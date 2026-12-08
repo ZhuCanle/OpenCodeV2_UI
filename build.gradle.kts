@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "ai.opencode"
-version = "1.3.13"
+version = "1.3.14"
 
 repositories {
     mavenCentral()
@@ -54,6 +54,13 @@ intellijPlatform {
         }
 
         changeNotes = """
+            <h2>1.3.14</h2>
+            <ul>
+                <li>Fix: prevent unbounded snapshot reads from exhausting IDE memory and interrupting automatic diff review at turn end.</li>
+                <li>Fix: skip build output directories, binary content, and files larger than 1 MiB when refreshing snapshot caches, and discard stale cached text for skipped files.</li>
+                <li>Fix: overlapping sessions no longer reopen an identical pending diff review; a file is shown again only when its content changes.</li>
+                <li>Fix: session directories are sent to the server with forward slashes only, so POSIX paths such as /workspace stay usable when the IDE runs on Windows and opencode runs in docker (issue #4).</li>
+            </ul>
             <h2>1.3.13</h2>
             <ul>
                 <li>Fix: automatic diff popups show only the current turn's changes, matching V1 behavior instead of resurfacing all historical pending entries.</li>
