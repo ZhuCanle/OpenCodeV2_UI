@@ -43,6 +43,10 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 open class SessionManager(private val project: Project) : Disposable {
 
+    companion object {
+        private const val MAX_SNAPSHOT_BYTES = 1024 * 1024
+    }
+
     private val logger = Logger.getInstance(SessionManager::class.java)
 
     // ==================== Turn State ====================
@@ -208,6 +212,21 @@ open class SessionManager(private val project: Project) : Disposable {
         }
     }
 
+    private fun isSnapshotExcluded(file: File): Boolean {
+        val relativePath = PathUtil.relativizeToProject(currentBasePath(), file.path)
+        val segments = PathUtil.toSystemIndependentPath(relativePath).split('/')
+        return segments.dropLast(1).any { it == "target" || it == "build" || it == ".gradle" } ||
+            file.length() > MAX_SNAPSHOT_BYTES
+    }
+
+    /** Bound the actual read too: a log may grow after the size check. */
+    private fun readSnapshotText(file: File): String? {
+        if (!file.isFile || isSnapshotExcluded(file)) return null
+        val bytes = file.inputStream().use { it.readNBytes(MAX_SNAPSHOT_BYTES + 1) }
+        if (bytes.size > MAX_SNAPSHOT_BYTES || bytes.any { it == 0.toByte() }) return null
+        return bytes.toString(Charsets.UTF_8)
+    }
+
     // ==================== Document Listener ====================
     
     private val documentListener = object : DocumentListener {
@@ -271,6 +290,7 @@ open class SessionManager(private val project: Project) : Disposable {
     internal fun captureContentBeforeChange(file: VirtualFile?) {
         if (file == null || !file.isValid || file.isDirectory) return
         if (!acceptsChange(file)) return
+        if (file.length > MAX_SNAPSHOT_BYTES || isSnapshotExcluded(File(file.path))) return
         if (file.fileType.isBinary) {
             logger.info("[Turn ${turnNumbers()}] Skipping binary file: ${file.path}")
             return
@@ -299,14 +319,14 @@ open class SessionManager(private val project: Project) : Disposable {
             try {
                 val ioFile = File(file.path)
                 if (ioFile.exists()) {
-                    record(ioFile.readText())
+                    readSnapshotText(ioFile)?.let { record(it) }
                     logger.info("[Turn ${turnNumbers()}] Captured via java.io.File for: $relativePath")
                 } else {
                     logger.warn("[Turn ${turnNumbers()}] File not found on disk: $relativePath. Trying LocalHistory...")
                     // Fallback to LocalHistory (Last known state provided by IDE)
                     // This handles external deletions where VFS event comes after physical deletion.
                     val bytes = LocalHistory.getInstance().getByteContent(file) { true }
-                    if (bytes != null && bytes.isNotEmpty()) {
+                    if (bytes != null && bytes.isNotEmpty() && bytes.size <= MAX_SNAPSHOT_BYTES) {
                         record(String(bytes, Charsets.UTF_8))
                         logger.info("[Turn ${turnNumbers()}] Captured via LocalHistory (Latest) for: $relativePath")
                     } else {
@@ -790,13 +810,26 @@ open class SessionManager(private val project: Project) : Disposable {
             true
         }
 
-        // 4. Store Pending
-        synchronized(scopeLock) {
+        // 4. Publish only new review snapshots. Concurrent sessions can report the same edit;
+        // keep the original entry identity so an already open review remains actionable.
+        return synchronized(scopeLock) {
             if (version != scopeVersion.get() || generation != turnVersion.get()) return emptyList()
-            filteredEntries.forEach { pendingDiffs[it.file] = it }
+            filteredEntries.filter { entry ->
+                val pending = pendingDiffs[entry.file]
+                val duplicate = pending != null &&
+                    pending.resolvedBefore == entry.resolvedBefore &&
+                    pending.resolvedAfter == entry.resolvedAfter &&
+                    pending.diff.newFile == entry.diff.newFile &&
+                    pending.diff.deleted == entry.diff.deleted &&
+                    pending.isNewFile == entry.isNewFile
+                if (duplicate) {
+                    logger.info("[DiffFilter] ${entry.file} -> SKIP: Identical pending review snapshot.")
+                } else {
+                    pendingDiffs[entry.file] = entry
+                }
+                !duplicate
+            }
         }
-        
-        return filteredEntries
     }
 
     /**
@@ -947,13 +980,17 @@ open class SessionManager(private val project: Project) : Disposable {
                 if (file.exists() && file.isFile) {
                     val relativePath = PathUtil.relativizeToProject(currentBasePath(), absPath)
                     try {
-                        val content = file.readText()
+                        val content = readSnapshotText(file)
                         // Ensure we store using the canonical relative path key
                         synchronized(scopeLock) {
                             if (!isCurrentScope(version) || generation != turnVersion.get()) return
-                            lastKnownFileStates[relativePath] = content
+                            if (content == null) {
+                                lastKnownFileStates.remove(relativePath)
+                            } else {
+                                lastKnownFileStates[relativePath] = content
+                            }
                         }
-                        logger.info("[Turn ${turnNumbers()}] Updated known state (late refresh) for $relativePath")
+                        logger.debug("[Turn ${turnNumbers()}] Known state refreshed for $relativePath (cached=${content != null})")
                     } catch (e: Exception) {
                         logger.warn("[Turn ${turnNumbers()}] Failed to update known state for $relativePath: ${e.message}")
                     }

@@ -9,6 +9,7 @@ import java.lang.reflect.Proxy
 import java.nio.file.Files
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -57,6 +58,38 @@ class SessionManagerV2DiffTest {
         file.writeText(content)
     }
 
+    @Test
+    fun turnEndSkipsUnsafeSnapshotsAndStillProducesSourceDiff() {
+        writeDisk("source.kt", "before")
+        sm.updateKnownState(listOf("source.kt"))
+        sm.onTurnStart("session")
+        writeDisk("source.kt", "after")
+        writeDisk("module/target/output.txt", "generated")
+        writeDisk("archive.jar.original", "PK\u0000binary")
+        writeDisk("large.log", "x".repeat(2 * 1024 * 1024))
+        val paths = listOf("source.kt", "module/target/output.txt", "archive.jar.original", "large.log")
+        paths.forEach { sm.onFileEdited("session", it) }
+
+        val snapshot = checkNotNull(sm.onTurnEnd("session"))
+
+        assertEquals(setOf("source.kt"), sm.getKnownFilePaths())
+        val diffs = sm.getProcessedDiffs(
+            listOf(FileDiff("source.kt", "", 1, 1, "modified")), snapshot
+        )
+        assertEquals(1, diffs.size)
+        assertEquals("before", diffs.single().resolvedBefore)
+        assertEquals("after", diffs.single().resolvedAfter)
+    }
+
+    @Test
+    fun unsafeReplacementEvictsPreviouslyCachedText() {
+        writeDisk("file.txt", "old text")
+        sm.updateKnownState(listOf("file.txt"))
+        writeDisk("file.txt", "\u0000binary")
+        sm.updateKnownState(listOf("file.txt"))
+        assertTrue(sm.getKnownFilePaths().isEmpty())
+    }
+
     private fun snapshotWith(
         capturedBefore: Map<String, String> = emptyMap(),
         knownStates: Map<String, String> = emptyMap(),
@@ -100,6 +133,39 @@ class SessionManagerV2DiffTest {
     }
 
     @Test
+    fun overlappingTurnsDoNotReplaceOrRedisplayIdenticalPendingDiffs() {
+        writeDisk("a.kt", "after")
+        val snapshot = snapshotWith(capturedBefore = mapOf("a.kt" to "before"), serverEdited = setOf("a.kt"))
+        val diff = FileDiff("a.kt", "first patch", 1, 1, "modified")
+        val original = sm.getProcessedDiffs(listOf(diff), snapshot).single()
+        val batch = DiffReviewBatch(listOf(original))
+
+        val repeated = sm.getProcessedDiffs(
+            listOf(diff.copy(patch = "different wire representation")), snapshot.copy(turnNumber = 2)
+        )
+        assertTrue(repeated.isEmpty())
+        assertSame(original, sm.getDiffForFile("a.kt"))
+        assertEquals(listOf(original), batch.remaining(sm))
+
+        writeDisk("a.kt", "new edit")
+        val changed = sm.getProcessedDiffs(listOf(diff), snapshot.copy(turnNumber = 3)).single()
+        assertEquals("new edit", changed.resolvedAfter)
+        assertTrue(batch.remaining(sm).isEmpty())
+    }
+
+    @Test
+    fun changedBaselineAndClearedScopeCanBeDisplayedAgain() {
+        writeDisk("a.kt", "after")
+        val diff = listOf(FileDiff("a.kt", "", 1, 1, "modified"))
+        val snapshot = snapshotWith(capturedBefore = mapOf("a.kt" to "before"), serverEdited = setOf("a.kt"))
+        sm.getProcessedDiffs(diff, snapshot)
+        val changedBaseline = snapshot.copy(capturedBeforeContent = mapOf("a.kt" to "another baseline"))
+        assertEquals("another baseline", sm.getProcessedDiffs(diff, changedBaseline).single().resolvedBefore)
+        sm.clear()
+        assertEquals(1, sm.getProcessedDiffs(diff, snapshot).size)
+    }
+
+    @Test
     fun deletedEmptyFileIsStillAChange() {
         val snapshot = snapshotWith(capturedBefore = mapOf("empty.txt" to ""), serverEdited = setOf("empty.txt"))
         val entries = sm.getProcessedDiffs(
@@ -108,7 +174,8 @@ class SessionManagerV2DiffTest {
         )
         assertEquals(1, entries.size)
         assertEquals("", entries.single().resolvedBefore)
-        assertEquals(1, sm.getProcessedDiffs(emptyList(), snapshot).size)
+        assertTrue(sm.getProcessedDiffs(emptyList(), snapshot).isEmpty())
+        assertSame(entries.single(), sm.getDiffForFile("empty.txt"))
     }
 
     @Test
