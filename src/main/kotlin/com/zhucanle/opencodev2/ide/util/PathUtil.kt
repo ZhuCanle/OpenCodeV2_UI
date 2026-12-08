@@ -10,14 +10,15 @@ object PathUtil {
         return FileUtil.toSystemIndependentName(path)
     }
 
-    fun toOpenCodeServerPath(path: String): String {
-        val normalized = FileUtil.toSystemIndependentName(path)
-        return if (isWindows()) {
-            normalized.replace("/", "\\")
-        } else {
-            normalized
-        }
-    }
+    /**
+     * The path the OpenCode server should use for a session directory.
+     *
+     * The server interprets this path in its own OS, which is not necessarily the IDE host's: with
+     * docker on Windows the service runs in a Linux container, so an IDE-side rewrite of
+     * `/workspace` to `\workspace` makes the directory unresolvable. OpenCode accepts forward
+     * slashes on every platform, so the host separator convention is never applied (issue #4).
+     */
+    fun toOpenCodeServerPath(path: String): String = FileUtil.toSystemIndependentName(path)
 
     /**
      * True when [a] and [b] point at the same directory, ignoring separator style and, on Windows,
