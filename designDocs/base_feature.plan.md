@@ -1,5 +1,8 @@
 # base_feature.plan.md - OpenCode JetBrains Plugin
 
+> Historical V1 design. For current shortcuts and behavior, see the [README](../README.md).
+> For the V2 transport, see the [OpenCode Server API notes](opencode_api_notes.md).
+
 **Author**: hhlai1990@gmail.com
 
 ## 概述

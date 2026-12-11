@@ -1,6 +1,6 @@
 # OpenCode V2 UI (unofficial)
 
-[![JetBrains Plugin](https://img.shields.io/badge/JetBrains-Plugin-blue)](https://plugins.jetbrains.com)
+[![JetBrains Plugin](https://img.shields.io/badge/JetBrains-Plugin-blue)](https://plugins.jetbrains.com/plugin/35185-opencode-v2-ui-unofficial-/)
 [![OpenCode](https://img.shields.io/badge/OpenCode-AI%20Agent-green)](https://opencode.ai)
 
 A JetBrains IDE plugin that integrates [OpenCode V2](https://opencode.ai) — the open-source AI coding agent — directly into your development workflow.
@@ -12,14 +12,14 @@ A JetBrains IDE plugin that integrates [OpenCode V2](https://opencode.ai) — th
 
 | Feature | Description | Shortcut (Mac) | Shortcut (Win/Linux) |
 |---------|-------------|----------------|----------------------|
-| **Quick Launch** | Connect to existing OpenCode server or create new terminal | `Cmd + \` | `Ctrl + \` |
+| **Quick Launch** | Open or focus the OpenCode terminal or web tab | `Cmd + \` | `Ctrl + \` |
 | **Add to Terminal** | Send current file/selection or selected files to OpenCode | `Opt + Cmd + K` | `Ctrl + Alt + K` |
 | **Diff Review** | View diffs and accept/reject changes in IDE | — | — |
-| **Notifications** | System alert when task completes | — | — |
-| **Auto-Resume** | Restore last session on launch | — | — |
+| **Notifications** | Get notified when a tracked turn succeeds, fails, or is interrupted | — | — |
+| **Auto-Resume** | Resume the most recent session when launching the local TUI with `--continue` | — | — |
 | **Smart Links** | Clickable file paths in terminal | — | — |
 | **Auth Support** | Basic auth password (auto-discovered for local, required for remote) | — | — |
-| **Local Change Alert** | Warn when local edits differ from AI output | — | — |
+| **Local Edit Protection** | Skip files edited in the IDE during the same turn and guard against stale review actions | — | — |
 | **Web UI Mode** | Open the opencode web UI in an IDE tab (JCEF) instead of the terminal | — | — |
 
 ### Feature Comparison with Claude Code
@@ -33,7 +33,7 @@ A JetBrains IDE plugin that integrates [OpenCode V2](https://opencode.ai) — th
 
 ### Sidebar Icon
 
-Click the **OpenCode V2** icon in the right sidebar to instantly focus or create an OpenCode terminal session.
+Click the **OpenCode V2** icon in the right sidebar to open the connection dialog or focus the active OpenCode tab.
 
 ### Context Menus
 
@@ -43,14 +43,15 @@ Click the **OpenCode V2** icon in the right sidebar to instantly focus or create
 
 ## Requirements
 
-- **JetBrains IDE**: IntelliJ IDEA, WebStorm, PyCharm, etc. — **2024.2** or later (`since-build 242`).
-  The plugin is compiled against IntelliJ Platform 2024.2 (so the bytecode runs on the JBR 21 that
-  ships with those builds) and verified against the current releases.
+- **JetBrains IDE**: IntelliJ IDEA, WebStorm, PyCharm, etc. — **2024.2** or later (`since-build 242`),
+  with the bundled Terminal plugin available. The build compiles against IntelliJ IDEA Community
+  2024.2.6. The local `verifyPlugin` task targets IDEA Community 2024.2.6 and IDEA 2026.2.3;
+  see Marketplace for published compatibility results. Web mode has additional requirements below.
 - **OpenCode v2 CLI**: the plugin targets opencode **v2** (verified with 2.0.x) and warns once when it
   connects to a different major version.
 
   - macOS / Linux: `brew install anomalyco/tap/opencode-v2`
-  - Other platforms: see [opencode.ai/download](https://opencode.ai/download)
+  - Other installation methods (including Windows): see the [official OpenCode v2 installation guide](https://opencode.ai/docs/).
 
   > **Note**: v2 conflicts with v1's `opencode` formula — both install an `opencode` binary — so remove
   > v1 first (`brew uninstall opencode`) if you have it. The npm package `opencode-ai` is the **v1**
@@ -58,10 +59,11 @@ Click the **OpenCode V2** icon in the right sidebar to instantly focus or create
 
 ## Installation
 
-> **Not published on the Marketplace yet.** This is a **separate plugin** (id `com.zhucanle.opencodev2.ide`),
-> distinct from the original *OpenCode UI*, so the two can be installed side by side.
+Install [OpenCode V2 UI (unofficial)](https://plugins.jetbrains.com/plugin/35185-opencode-v2-ui-unofficial-/)
+from the JetBrains Marketplace in **Settings** → **Plugins**. Its plugin ID is
+`com.zhucanle.opencodev2.ide`, so it can be installed alongside the original *OpenCode UI*.
 
-Build it from source and install the resulting zip:
+To install from source instead, build the plugin:
 
 ```bash
 ./gradlew buildPlugin
@@ -72,27 +74,26 @@ Then open **Settings** → **Plugins** → ⚙ → **Install Plugin from Disk…
 
 ## Usage
 
-### 1. Launch OpenCode Terminal
+### 1. Connect to OpenCode
 
 Press `Cmd+\` (Mac) or `Ctrl+\` (Win/Linux) to open the connection dialog. Two modes are supported:
 
 - **Local (default)**: The plugin uses the opencode v2 **background service**. If the service is not
   running it starts it (`opencode service start`), discovers its URL via `opencode service status`,
   and reads its Basic auth password from `service.json` in the opencode config directory
-  (`~/.config/opencode/service.json` on every platform; on Windows `%APPDATA%\opencode\service.json`
-  is also checked as a legacy fallback). It then opens
-  a TUI terminal tab (e.g. `OpenCode(49374)`) attached to that same service. The dialog host/port are
-  ignored for local use — the service owns its port, and the password is discovered automatically.
+  (`$XDG_CONFIG_HOME/opencode/service.json` when configured, otherwise `~/.config/opencode/service.json`;
+  Windows also checks `%APPDATA%\opencode\service.json` as a legacy fallback). In terminal mode it opens
+  a TUI tab (e.g. `OpenCode(49374)`) attached to that service. The service determines the address and port.
 - **Remote / existing server**: Enter `host:port` (e.g., `10.0.0.5:4096`) and the **password** to
-  connect to a server started with `opencode serve` on another machine. opencode v2 requires HTTP
-  Basic auth (`opencode:<password>`) on every request, so the password is required; `opencode serve`
-  prints it to stdout at startup.
+  connect to an existing `opencode serve` instance, including one running in a container. The
+  plugin uses HTTP Basic auth (`opencode:<password>`) for authenticated API requests. Use the password
+  printed at startup or the one set on the server with `OPENCODE_PASSWORD`. Without **Use web
+  interface**, this mode connects to the remote API and event stream without opening an editor tab.
 - **Web interface (optional)**: tick **Use web interface** in the dialog to open the opencode web UI
   in an IDE tab backed by JCEF instead of the terminal tab. The choice is remembered along
-  with the other connection settings. Requires JCEF support in the IDE (present in all mainstream
-  JetBrains IDEs; without it the terminal tab is used).
-  The web tab is registered through the `com.intellij.modules.jcef` module, which exists from
-  **2026.2** on; on 2024.2–2025.x the plugin runs in terminal mode only.
+  with the other connection settings. The web tab requires the `com.intellij.modules.jcef` module
+  (available from **2026.2**) and a runtime with JCEF support. If the web tab cannot be opened,
+  the plugin falls back to a local OpenCode terminal; that terminal does not attach to a remote server.
 
 *Your last connection settings (address, mode, password) are remembered automatically.*
 
@@ -103,7 +104,8 @@ Press `Cmd+\` (Mac) or `Ctrl+\` (Win/Linux) to open the connection dialog. Two m
 
 In the editor or Project View, press `Opt+Cmd+K` (Mac) or `Ctrl+Alt+K` (Win/Linux).
 
-- If the OpenCode terminal is not open yet, the plugin creates/focuses it automatically.
+- Open the OpenCode terminal first. This action inserts references into the terminal input and does
+  not send them to a web-only tab or submit a prompt.
 - In the editor, it shares the **current file** even if nothing is selected.
 
 ![Step 2: Selection](images/2.png)
@@ -112,7 +114,7 @@ The plugin will send:
 
 - **Editor selection**: `@path/to/file.kt#L10-25`
 - **Editor (no selection)**: `@path/to/file.kt`
-- **Project View selection**: `@path/to/file.kt` for each selected file
+- **Project View selection**: an `@path` reference for each selected file or folder
 
 ![Step 3: Result in Terminal](images/3.png)
 
@@ -120,7 +122,7 @@ This allows OpenCode to understand the context of your question or request.
 
 ### 3. Sidebar Button
 
-Click the **OpenCode V2** icon in the right sidebar to quickly focus or create the opencode terminal.
+Click the **OpenCode V2** icon in the right sidebar to open the connection dialog or focus the active terminal or web tab.
 
 ![Step 4: Sidebar Button](images/4.png)
 
@@ -128,19 +130,21 @@ Click the **OpenCode V2** icon in the right sidebar to quickly focus or create t
 
 When OpenCode edits files, the plugin opens a native IDE diff viewer.
 
-- **Chronological View**: Changes are shown in the order they were made, starting from the first modified file.
 - **Navigation**: Use **← →** arrows to switch files and **↑ ↓** arrows to jump between changes.
-- **Trigger**: The diff viewer opens automatically when OpenCode finishes a response (session idle).
-- **Progress**: The title shows your review progress (e.g., `1 of 5`) for multi-file changes.
-- **Accept**: Writes the AI's changes to disk and stages the file (git add). Automatically opens the next file.
-- **Reject**: Restores the file to its state before the AI started editing. Automatically opens the next file.
-- **Local Modified**: The diff title shows `(Local Modified)` when your file differs from AI output.
+- **Trigger**: The viewer opens automatically when a tracked turn ends and has reviewable changes.
+  It skips files edited by the user during that turn and does not reopen an identical pending diff.
+- **Progress**: The title shows the file's position in the review batch (e.g., `[1/5]`).
+- **Accept**: Stages the saved change with `git add` if the working tree still matches the review snapshot.
+- **Reject**: Restores the original content when it is available, or removes a confirmed new file.
+  The action can be refused if the file or editor content changed after the review snapshot.
+- After a successful Accept or Reject, the viewer advances to the next pending file in the batch, if any.
 
 ![Diff Viewer](images/5.png)
 
 ### 5. Task Notifications
 
-The plugin sends a system notification when OpenCode finishes a task (transitions from Busy to Idle). This allows you to switch to other work while the AI is generating code, and be notified immediately when it's done.
+The plugin sends an IDE notification and requests a desktop notification when a tracked turn succeeds,
+fails, or is interrupted.
 
 > **Tip**: To receive desktop notifications, please ensure your operating system allows notifications for the JetBrains IDE (e.g., on macOS: *System Settings > Notifications > IntelliJ IDEA*).
 
@@ -176,7 +180,7 @@ Install the opencode **v2** CLI:
 brew install anomalyco/tap/opencode-v2   # macOS / Linux
 ```
 
-Other platforms: [opencode.ai/download](https://opencode.ai/download)
+Other installation methods: [OpenCode v2 installation guide](https://opencode.ai/docs/)
 
 ### "OpenCode Version Mismatch" warning
 

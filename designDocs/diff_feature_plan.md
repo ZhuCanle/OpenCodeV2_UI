@@ -1,5 +1,8 @@
 # OpenCode JetBrains 差异对比功能设计
 
+> Historical diff design. For current review behavior, see the [README](../README.md#4-review-diffs).
+> For the V2 diff endpoint and turn events, see the [OpenCode Server API notes](opencode_api_notes.md).
+
 ## 概述
 
 本文档描述了 OpenCode JetBrains 插件的 diff 工作流。设计理念与 Claude Code 一致：以工作区（Working Tree）为事实来源，依赖显式的 `file.edited` 事件和 `DocumentListener` 来归因变更，并使用 LocalHistory 进行安全回滚。

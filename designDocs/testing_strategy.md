@@ -11,13 +11,14 @@
 ### 测试架构
 
 ```
-Layer 3: Real IDE + Real OpenCode Server (RealProcessIntegrationTest)
-Layer 1: Mock IDE + Fake Server (OpenCodeLogicTest)
+IDE-backed file and Git integration: RealProcessIntegrationTest
+Live OpenCode server (opt-in): RealServerIntegrationTest
+Isolated logic and HTTP fixtures: OpenCodeLogicTest and API tests
 ```
 
 ### 1. 逻辑单元测试 (`OpenCodeLogicTest`)
 
-**位置**: `src/test/kotlin/ai/opencode/ide/jetbrains/integration/OpenCodeLogicTest.kt`
+**Location**: `src/test/kotlin/com/zhucanle/opencodev2/ide/integration/OpenCodeLogicTest.kt`
 
 **目的**: 在受控环境中验证核心业务逻辑，特别是复杂的并发和状态管理场景。
 
@@ -39,7 +40,7 @@ Layer 1: Mock IDE + Fake Server (OpenCodeLogicTest)
 
 ### 2. 集成测试 (Integration Tests)
 
-**位置**: `src/test/kotlin/ai/opencode/ide/jetbrains/integration/`
+**Location**: `src/test/kotlin/com/zhucanle/opencodev2/ide/integration/`
 
 分为两个类：
 
@@ -60,7 +61,7 @@ Layer 1: Mock IDE + Fake Server (OpenCodeLogicTest)
 ./gradlew test
 
 # 运行特定测试
-./gradlew test --tests "ai.opencode.ide.jetbrains.integration.OpenCodeLogicTest"
+./gradlew test --tests "com.zhucanle.opencodev2.ide.integration.OpenCodeLogicTest"
 
 # 运行真实服务集成测试（需要本机 opencode CLI）
 ./gradlew test -PwithRealServer --tests "*RealServerIntegrationTest*"
@@ -72,7 +73,7 @@ Layer 1: Mock IDE + Fake Server (OpenCodeLogicTest)
 
 本节详细分析 Turn 隔离的内部逻辑流。
 
-### 核心数据流 (2026-01-24 Update)
+### V2 Turn Lifecycle
 
 ```mermaid
 sequenceDiagram
@@ -86,17 +87,17 @@ sequenceDiagram
     
     par Signal Separation
         SessionManager->>SessionManager: Capture VFS Changes -> vfsChangedFiles
-        SSE->>SessionManager: file.edited -> serverEditedFiles
+        SSE->>SessionManager: session.step.ended files[] -> serverEditedFiles
     and Pre-emptive Capture
         SessionManager->>SessionManager: beforeContentsChange -> capturedBeforeContent
     end
     
-    SSE->>SessionManager: session.step.ended
+    SSE->>SessionManager: session.execution.succeeded / failed / interrupted
     SessionManager->>Snapshot: onTurnEnd() -> Create TurnSnapshot
     Note right of Snapshot: Holds vfsChangedFiles, serverEditedFiles, capturedBeforeContent
     
-    SessionManager->>DiffViewer: processDiffs(Snapshot)
-    DiffViewer->>DiffViewer: Resolve Before using Captured Content
+    SessionManager->>SessionManager: Resolve before and after from snapshot and disk
+    SessionManager->>DiffViewer: Show reviewable entries from this turn
 ```
 
 ### 关键机制

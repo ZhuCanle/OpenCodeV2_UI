@@ -3,7 +3,7 @@
 > 本插件已 **v2-only**。本文档记录 opencode v2 的 `/api` 接口面、认证方式与服务发现流程。
 >
 > 参考来源：
-> - 官方文档：https://opencode.ai/docs/server/
+> - 官方文档：https://opencode.ai/docs/api 与 https://opencode.ai/docs/cli/web
 > - 本机验证：opencode v2.0.29（`opencode serve` / `opencode service status`）
 
 ---
@@ -11,12 +11,11 @@
 ## 总览
 
 - opencode v2 的 HTTP API 全部位于 **`/api`** 前缀下（v1 的 `/session`、`/global/*` 顶层路径已废弃）。
-- **每个 `/api/*` 路由都需要 HTTP Basic 认证**（用户名固定 `opencode`，密码为服务生成）。缺失认证返回 `401`。
+- Authenticated API routes use HTTP Basic auth with the fixed username `opencode`. `/api/info` can be read without credentials, so the plugin probes `/api/session` to verify them.
 - 除 `/api/info` 外，响应统一包裹在 `{data: ...}` 信封中；`/api/info` 直接返回裸对象。
 - SSE 事件通过 `GET /api/event?directory=` 订阅；v1 的 `/global/event` 已不再使用。
   **注意：服务端不会按 `directory` 过滤事件流**——订阅者能收到所有目录的事件，每条事件自带
-  `location.directory`。插件必须在客户端按 `location.directory` 过滤，否则多开窗口时 A 项目的
-  会话事件会跑到 B 项目里（表现为 diff/改动 tab 弹到当前聚焦的窗口）。
+  `location.directory` when available. The plugin filters those frames by directory and uses session ownership for execution events without a directory.
 
 ---
 
@@ -88,8 +87,9 @@
 
 ### 本插件关注的 v2 事件
 
-插件 v2-only，仅解码以下事件，其余一律归为 `UnknownEvent` 忽略：
+The v2 decoder handles these events:
 
+- `session.created` registers the session ID for the event's project.
 - `session.execution.started` → `{sessionID}`：一轮对话开始（真正的 v2 "busy" 信号）。
 - `session.execution.succeeded | failed | interrupted` → `{sessionID}`：一轮对话结束；`failed` 另带 `error.message`。
 - `session.step.ended` → `{sessionID, assistantMessageID?, files:[], snapshot?}`：单步结束，携带该步内变更的文件列表（取代 v1 的 `session.diff`）。
@@ -100,7 +100,7 @@
 
 ### 其他 v2 事件（当前忽略）
 
-- `session.created | updated | deleted`、`session.error`、`session.compacted`。
+- `session.updated | deleted`、`session.error`、`session.compacted`。
 - `message.updated`、`message.part.updated | removed | delta`、`command.executed`。
 - `vcs.branch.updated`、`worktree.ready | failed`、`mcp.*`、`permission.*`、`filesystem.changed`、
   `server.connected`、`global.disposed`、`tui.*`。
@@ -113,8 +113,9 @@
 - `GET /api/session?directory=`：连接时的凭据探测（`checkAuth`）；`/api/info` 是匿名的，无法验证密码
 - `GET /api/session/{id}/diff?directory=`：获取一轮 diff（**省略 `from`**，默认为最新一轮 user 消息）
 - `GET /api/event?directory=`：SSE 事件订阅
-- 订阅事件（仅此三类，其余忽略）：`session.execution.*`、`session.step.ended`
+- Work tracked by the plugin: `session.created`, `session.execution.*`, and `session.step.ended`.
 - `@`-引用写入终端 TTY（不再使用 `/tui/append-prompt`）
 
-> 说明：`OpenCodeApiClient` 还定义了 `getSessions` / `getActiveSession` / `getSession`，但插件主流程不使用
-> `/api/session/active` 与 `/api/session/{id}`；会话列表经 `GET /api/session` 仅用于凭据探测。
+> The plugin also queries `GET /api/session?directory=` when connecting to seed the set of session
+> IDs owned by the project. `getActiveSession` and `getSession` are available in the client but are
+> not used by the main connection flow.

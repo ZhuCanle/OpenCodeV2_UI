@@ -20,8 +20,8 @@ repositories {
 // Read more: https://plugins.jetbrains.com/docs/intellij/tools-intellij-platform-gradle-plugin.html
 dependencies {
     intellijPlatform {
-        // Compile against the OLDEST IDE we support (2024.3), so the bytecode targets the JVM that
-        // build ships with (JBR 21) and no API newer than 2024.3 slips into the plugin. Running on
+        // Compile against the oldest platform we support (2024.2), so the bytecode targets the JVM that
+        // build ships with (JBR 21) and no API newer than 2024.2 slips into the plugin. Running on
         // newer IDEs is then checked by the Plugin Verifier instead (see pluginVerification below).
         // NOTE: from 2025.3 on, Community/Ultimate are published as a single "IntelliJ IDEA"
         // artifact; older releases still use the separate ideaIC/ideaIU coordinates.
@@ -158,7 +158,7 @@ intellijPlatform {
 
         ides {
             // Check the two ends of the supported range: the minimum IDE (what we compile against)
-            // and the current release. That catches both "uses an API the minimum IDE lacks" and
+            // and a newer release. That catches both "uses an API the minimum IDE lacks" and
             // "uses an API a newer IDE removed", without downloading every recommended build
             // (~12 GB of IDEs). Switch to recommended() for a full sweep before a major upload.
             create(IntelliJPlatformType.IntellijIdeaCommunity, "2024.2.6")
@@ -180,7 +180,7 @@ kotlin {
 
 tasks {
     // NOTE: Java/Kotlin JVM targets are intentionally NOT set here. The IntelliJ Platform Gradle
-    // plugin pins the toolchain to the JVM required by the target IDE (JBR 25 for 2026.2), and
+    // plugin pins the toolchain to the JVM required by the compile target (JBR 21 for 2024.2), and
     // overrides any hand-written target, which used to leave compileJava (17) and compileKotlin
     // (25) inconsistent. Letting the plugin own it keeps both tasks aligned.
 
