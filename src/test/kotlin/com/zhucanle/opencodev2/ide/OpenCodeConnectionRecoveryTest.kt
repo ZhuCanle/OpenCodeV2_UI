@@ -261,6 +261,41 @@ class OpenCodeConnectionRecoveryTest : BasePlatformTestCase() {
         }
     }
 
+    fun testLateLocalRediscoveryCannotBypassAuthenticationPause() {
+        val original = ServiceEndpoint("127.0.0.1", server.activePort, "original")
+        val replacement = original.copy(port = 1234, password = "replacement")
+        val endpoints = ArrayDeque(listOf(original, replacement))
+        val opened = mutableListOf<String>()
+        val instance = OpenCodeService(project, ConnectionAdapters(
+            schedule = { _, job -> retries.add(job) },
+            ui = { notifications.add(it) },
+            binary = { "local-cli" },
+            discover = { endpoints.removeFirst() },
+            openWeb = { _, file, _, complete ->
+                opened.add(file.targetUrl)
+                complete(true)
+            }
+        ), manager)
+        try {
+            server.setSessions("{}", 500)
+            instance.processConnectionChoice(ConnectionInfo(true, "", 0, null, true))
+            retries.remove().run()
+            notifications.remove().run()
+            repeat(2) { retries.remove().run() }
+            retries.remove().run() // Rediscovery has finished but its EDT publication is delayed.
+            assertEmpty(endpoints)
+            val publishReplacement = notifications.remove()
+            server.setSessions("{}", 403)
+            retries.remove().run()
+            assertEquals("Credential warning and manual recovery", 2, notifications.size)
+            publishReplacement.run()
+            assertEquals(listOf("http://127.0.0.1:${server.activePort}"), opened)
+            assertEmpty("A late endpoint must not start a new connection", retries)
+        } finally {
+            Disposer.dispose(instance)
+        }
+    }
+
     fun testLateLocalDiscoveryAndPasteCannotReachNewRemoteWebConnection() {
         val writes = mutableListOf<String>()
         val web = mutableListOf<ServiceEndpoint>()

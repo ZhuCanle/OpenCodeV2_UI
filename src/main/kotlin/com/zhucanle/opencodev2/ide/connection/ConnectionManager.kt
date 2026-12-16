@@ -55,6 +55,20 @@ internal class ConnectionManager(
         return current
     }
 
+    /** Check and replace under the same lock as authentication rejection. Only manual
+     * recovery may clear a rejected generation, even if discovery found another port. */
+    @Synchronized
+    fun acceptLocalDiscovery(
+        context: ConnectionContext,
+        lastStream: Long,
+        endpoint: ServiceEndpoint,
+        binary: String
+    ): ConnectionContext? {
+        if (!valid(context) || !context.local || credentialsRejected || connected ||
+            successfulStreams != lastStream || endpoint == context.endpoint) return null
+        return begin(true, context.web, context.directory, endpoint, binary = binary)
+    }
+
     @Synchronized
     fun restart(context: ConnectionContext): ConnectionContext {
         if (!valid(context)) return current

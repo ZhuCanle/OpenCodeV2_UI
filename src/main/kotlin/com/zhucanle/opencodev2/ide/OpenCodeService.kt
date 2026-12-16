@@ -622,14 +622,13 @@ class OpenCodeService internal constructor(
             if (!connections.valid(context)) return@worker
             val endpoint = binary?.let { adapters.discover(it) }
             connections.ui(context) {
-                if (recovering && (connected || lastStream != connections.successfulStreams ||
-                    endpoint == null || endpoint == context.endpoint)) return@ui
-                if (endpoint == null) {
+                if (binary == null || endpoint == null) {
+                    if (recovering) return@ui
                     val message = if (binary == null) "OpenCode CLI not found." else "OpenCode service unavailable."
                     Messages.showErrorDialog(project, message, "OpenCode")
                     return@ui
                 }
-                val resolved = connections.begin(true, context.web, context.directory, endpoint, binary = binary)
+                val resolved = connections.acceptLocalDiscovery(context, lastStream, endpoint, binary) ?: return@ui
                 if (recovering) releaseResources()
                 activate(resolved)
             }
