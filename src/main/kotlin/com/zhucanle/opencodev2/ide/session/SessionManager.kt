@@ -1210,9 +1210,10 @@ open class SessionManager(private val project: Project) : Disposable {
                     before.lastModifiedTime() == now.lastModifiedTime()
             }
 
-            fun canMutate(): Boolean {
+            fun canMutate(verifyReplacement: (() -> Boolean)? = null): Boolean {
                 // Neither a read action nor scopeLock may span the potentially slow disk comparison.
                 if (!sameTarget() || !matchesDiskBytes(target, expectedBytes) || !sameTarget()) return false
+                if (verifyReplacement != null && (!verifyReplacement() || !sameTarget())) return false
                 return runReadAction { unchanged() && !document.isWritable }
             }
 
@@ -1236,7 +1237,7 @@ open class SessionManager(private val project: Project) : Disposable {
         }
     }
 
-    private fun restoreFile(target: Path, bytes: ByteArray, canMutate: () -> Boolean): Boolean {
+    private fun restoreFile(target: Path, bytes: ByteArray, canMutate: (() -> Boolean) -> Boolean): Boolean {
         val temporary = Files.createTempFile(target.parent, ".opencode-", ".tmp")
         val key = Files.readAttributes(temporary, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
         fun ownsTemporary(): Boolean {
@@ -1253,7 +1254,8 @@ open class SessionManager(private val project: Project) : Disposable {
                 Files.getFileAttributeView(temporary, PosixFileAttributeView::class.java, NOFOLLOW_LINKS)
                     .setPermissions(permissions)
             }
-            if (!canMutate() || !ownsTemporary()) return false
+            fun verifiedTemporary() = ownsTemporary() && matchesDiskBytes(temporary, bytes)
+            if (!canMutate(::verifiedTemporary) || !ownsTemporary()) return false
             Files.move(temporary, target, ATOMIC_MOVE, REPLACE_EXISTING)
             moved = true
             return true

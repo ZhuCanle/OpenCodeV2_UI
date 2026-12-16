@@ -103,6 +103,34 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         assertFalse(directory.listFiles().orEmpty().any { it.name.startsWith(".opencode-") })
     }
 
+    fun testRejectRefusesTemporaryRewriteDuringTargetComparison() {
+        val vf = createFile("restore.txt", "AI edit")
+        val document = checkNotNull(FileDocumentManager.getInstance().getDocument(vf))
+        var rewritten = false
+        Disposer.dispose(manager)
+        manager = object : SessionManager(project) {
+            override fun matchesDiskBytes(target: Path, expected: ByteArray): Boolean {
+                if (target == File(vf.path).toPath()) {
+                    directory.listFiles().orEmpty().singleOrNull { it.name.startsWith(".opencode-") }?.let {
+                        val time = Files.getLastModifiedTime(it.toPath())
+                        it.writeText("tampered")
+                        Files.setLastModifiedTime(it.toPath(), time)
+                        rewritten = true
+                    }
+                }
+                return super.matchesDiskBytes(target, expected)
+            }
+        }.apply { activeBasePath = directory.path }
+        val entry = DiffEntry(vf.path, FileDiff(vf.path, "", 1, 1, "modified"),
+            resolvedBefore = "original", resolvedAfter = "AI edit")
+        val result = reject(entry)
+        assertTrue(rewritten)
+        assertEquals("AI edit", File(vf.path).readText())
+        assertFalse(result)
+        assertTrue(document.isWritable)
+        assertFalse(directory.listFiles().orEmpty().any { it.name.startsWith(".opencode-") })
+    }
+
     fun testRejectDeletesUnchangedNewFileAndRefreshesVfs() {
         val vf = createFile("created.txt", "AI edit")
         val disk = File(vf.path)
