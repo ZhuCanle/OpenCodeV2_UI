@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit
  * 2. Changes a git operation rewrote in the working tree (`git pull`, `git merge`, rebases, stash).
  *
  * The first kind is filtered by the project roots. The second kind cannot be told apart from an
- * agent edit by content, so git metadata writes are used as the signal: `FETCH_HEAD`, `ORIG_HEAD`,
+ * agent edit by content, so git metadata writes are used as the signal: `ORIG_HEAD`,
  * merge/rebase markers open a short window, and every working-tree file that changes inside that
  * window is remembered as "git touched" and kept out of the diff pipeline.
  *
@@ -129,7 +129,6 @@ internal class ChangeScope(
 
         /** Git metadata files only written by working-tree-changing operations. */
         internal val GIT_OPERATION_MARKERS = setOf(
-            "FETCH_HEAD",
             "ORIG_HEAD",
             "MERGE_HEAD",
             "MERGE_MSG",

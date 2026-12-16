@@ -131,6 +131,66 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         assertFalse(directory.listFiles().orEmpty().any { it.name.startsWith(".opencode-") })
     }
 
+    fun testAddedWithoutCreationCannotTruncateOrStageAnUnknownOriginal() {
+        git("init")
+        val vf = createFile("unknown.txt", "AI edit")
+        val snapshot = TurnSnapshot(1, emptySet(), setOf(vf.name), emptySet(), emptySet(), null)
+        val entry = manager.getProcessedDiffs(listOf(FileDiff(vf.name, "", 1, 0, "added")), snapshot).single()
+        assertFalse(reject(entry))
+        assertFalse(accept(entry))
+        assertEquals("AI edit", File(vf.path).readText())
+        assertEquals("", git("ls-files"))
+    }
+
+    fun testLateCreationDoesNotDeleteAnOriginallyEmptyFile() {
+        val vf = createFile("empty.txt", "AI edit")
+        val snapshot = TurnSnapshot(1, emptySet(), setOf(vf.name), emptySet(), emptySet(), null,
+            knownFileStates = mapOf(vf.name to ""))
+        val entry = manager.getProcessedDiffs(listOf(FileDiff(vf.name, "", 1, 0, "added")), snapshot,
+            extraAiCreatedFiles = setOf(vf.name)).single()
+        assertEquals("modified", entry.diff.status)
+        assertTrue(reject(entry))
+        assertEquals("", File(vf.path).readText())
+    }
+
+    fun testLateDeleteThenCreateCannotProveANewFile() {
+        val old = createFile("replacement.txt", "unknown original")
+        val name = old.name
+        manager.onTurnStart("s")
+        manager.onFileEdited("s", name)
+        val snapshot = checkNotNull(manager.onTurnEnd("s")).copy(baselineLabel = null, knownFileStates = emptyMap())
+        runWriteAction { old.delete(this) }
+        val replacement = createFile(name, "AI edit")
+        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot,
+            manager.getLiveVfsChangedFiles(), manager.getLiveAiCreatedFiles()).single()
+        assertFalse(reject(entry))
+        assertEquals("AI edit", File(replacement.path).readText())
+    }
+
+    fun testAddedAfterTurnEndUsesRealRefreshEvidence() {
+        val name = "late.txt"
+        val parent = checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByIoFile(directory))
+        assertTrue(parent.children.isEmpty())
+        manager.onTurnStart("s")
+        manager.onFileEdited("s", name)
+        val snapshot = checkNotNull(manager.onTurnEnd("s"))
+        val vf = createFile(name, "AI edit")
+        assertTrue(name in manager.getLiveAiCreatedFiles())
+        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot,
+            manager.getLiveVfsChangedFiles(), manager.getLiveAiCreatedFiles()).single()
+        assertTrue(entry.isNewFile)
+        assertTrue(reject(entry))
+        assertFalse(vf.isValid)
+    }
+
+    fun testRejectRefusesOversizedOriginalForDeletion() {
+        val path = File(directory, "large.txt")
+        val entry = DiffEntry(path.path, FileDiff(path.path, "", 0, 1, "deleted"),
+            resolvedBefore = "é".repeat(512 * 1024 + 1))
+        assertFalse(reject(entry))
+        assertFalse(path.exists())
+    }
+
     fun testRejectDeletesUnchangedNewFileAndRefreshesVfs() {
         val vf = createFile("created.txt", "AI edit")
         val disk = File(vf.path)

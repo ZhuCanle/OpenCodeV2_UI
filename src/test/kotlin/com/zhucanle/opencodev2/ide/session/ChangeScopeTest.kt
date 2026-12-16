@@ -21,7 +21,7 @@ class ChangeScopeTest {
 
     @Test
     fun foreignGitMetadataDoesNotSuppressProjectEdits() {
-        scope.classify("$other/.git/FETCH_HEAD")
+        scope.classify("$other/.git/MERGE_HEAD")
         assertEquals(ChangeScope.Verdict.TRACK, scope.classify("$root/src/Main.kt"))
         assertTrue(scope.gitTouchedPaths().isEmpty())
     }
@@ -59,11 +59,11 @@ class ChangeScopeTest {
     }
 
     @Test
-    fun fetchHeadOpensTheGitOperationWindow() {
+    fun fetchAloneDoesNotHideAnImmediateEdit() {
         assertEquals(ChangeScope.Verdict.IGNORE_METADATA, scope.classify("$root/.git/FETCH_HEAD"))
 
-        assertEquals(ChangeScope.Verdict.IGNORE_GIT_OPERATION, scope.classify("$root/src/Pulled.kt"))
-        assertTrue(scope.gitTouchedPaths().contains("$root/src/Pulled.kt"))
+        assertEquals(ChangeScope.Verdict.TRACK, scope.classify("$root/src/Main.kt"))
+        assertTrue(scope.gitTouchedPaths().isEmpty())
     }
 
     @Test

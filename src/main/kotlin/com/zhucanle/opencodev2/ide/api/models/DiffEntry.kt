@@ -30,15 +30,11 @@ data class DiffEntry(
     /** Identifies the working-directory scope that produced this snapshot. */
     val scopeVersion: Int? = null
 ) {
-    /** 
-     * True if this is a newly created file. 
-     * Must satisfy BOTH:
-     * 1. VFS detected a creation event (physical creation).
-     * 2. Server Diff reports `status == "added"` (logical creation).
-     * This prevents "Replace" operations (Delete+Create) from being treated as New Files,
-     * ensuring Reject restores the original content instead of deleting the file.
-     */
-    val isNewFile: Boolean get() = isCreatedExplicitly && diff.newFile
+    /** Only a confirmed addition can be deleted. Even an empty original is a modification. */
+    val isNewFile: Boolean get() = isCreatedExplicitly && diff.newFile && resolvedBefore == ""
+
+    /** An unproven addition is preview-only. Proven replacements are normalized to modifications. */
+    val canApply: Boolean get() = resolvedBefore != null && (!diff.newFile || isNewFile)
     
     /** Get the before content: the local snapshot resolution, empty when nothing was captured. */
     val beforeContent: String get() = resolvedBefore ?: ""

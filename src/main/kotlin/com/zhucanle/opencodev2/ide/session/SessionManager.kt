@@ -2,6 +2,7 @@ package com.zhucanle.opencodev2.ide.session
 
 import com.zhucanle.opencodev2.ide.api.models.DiffEntry
 import com.zhucanle.opencodev2.ide.api.models.FileDiff
+import com.zhucanle.opencodev2.ide.session.FileSnapshotStore.Companion.MAX_SNAPSHOT_BYTES
 import com.zhucanle.opencodev2.ide.util.PathUtil
 
 import com.intellij.history.Label
@@ -20,7 +21,6 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.vfs.LocalFileSystem
-import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileEvent
 import com.intellij.openapi.vfs.VirtualFileListener
@@ -52,10 +52,6 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 open class SessionManager(private val project: Project) : Disposable {
 
-    companion object {
-        private const val MAX_SNAPSHOT_BYTES = 1024 * 1024
-    }
-
     private val logger = Logger.getInstance(SessionManager::class.java)
 
     // ==================== Turn State ====================
@@ -79,6 +75,7 @@ open class SessionManager(private val project: Project) : Disposable {
         val aiCreatedFiles = ConcurrentHashMap.newKeySet<String>()
         val userEditedFiles = ConcurrentHashMap.newKeySet<String>()
         val capturedBeforeContent = ConcurrentHashMap<String, String>()
+        val existedBefore = ConcurrentHashMap.newKeySet<String>()
 
         /** Known file contents at the start of this turn (the 'Before' baseline). */
         @Volatile
@@ -104,12 +101,7 @@ open class SessionManager(private val project: Project) : Disposable {
     private val lateVfsChangedFiles = ConcurrentHashMap.newKeySet<String>()
     private val lateAiCreatedFiles = ConcurrentHashMap.newKeySet<String>()
 
-    /** 
-     * Cache of last known file content after a Reject operation.
-     * Used as a reliable fallback for 'Before' content if LocalHistory fails/is empty 
-     * and Server state is stale (e.g. Server thinks file is deleted).
-     */
-    private val lastKnownFileStates = ConcurrentHashMap<String, String>()
+    private val lastKnownFileStates = FileSnapshotStore()
 
     // ==================== Pending Diffs ====================
     
@@ -173,7 +165,7 @@ open class SessionManager(private val project: Project) : Disposable {
     private fun absolutePathOf(filePath: String): String? {
         val normalized = PathUtil.toSystemIndependentPath(filePath)
         if (File(normalized).isAbsolute) return normalized
-        return PathUtil.resolveToSystemIndependentPath(currentBasePath(), normalized)
+        return PathUtil.resolveLiteralPath(currentBasePath(), normalized)
     }
 
     /** True when [filePath] (relative or absolute) belongs to this window's project. */
@@ -192,6 +184,7 @@ open class SessionManager(private val project: Project) : Disposable {
                 val relativePath = PathUtil.relativizeToProject(currentBasePath(), file.path)
                 // A pending diff captured before the operation no longer matches the file on disk.
                 pendingDiffs.remove(relativePath)
+                lastKnownFileStates.update(relativePath, FileState.Unknown)
                 logger.info("[Git] Ignoring change caused by a git operation: $relativePath")
                 false
             }
@@ -203,39 +196,13 @@ open class SessionManager(private val project: Project) : Disposable {
         }
     }
 
-    /**
-     * Binary files cannot be rendered as text diffs: reading a PNG as text yields garbage, which is
-     * how an image once ended up in the diff viewer. A NUL byte in the head of the file is the
-     * usual binary marker (`git` uses the same rule).
-     */
-    private fun isBinaryFile(absolutePath: String): Boolean {
-        val file = File(absolutePath)
-        if (!file.isFile) return false
-        return try {
-            file.inputStream().use { input ->
-                val buffer = ByteArray(1024)
-                val read = input.read(buffer)
-                read > 0 && buffer.copyOf(read).any { it == 0.toByte() }
-            }
-        } catch (e: Exception) {
-            logger.debug("[Scope] Binary check failed for $absolutePath: ${e.message}")
-            false
+    private fun readSnapshot(path: String): FileState {
+        val absolute = absolutePathOf(path) ?: return FileState.Unknown
+        val relative = PathUtil.relativizeToProject(currentBasePath(), absolute)
+        if (relative.split('/').dropLast(1).any { it == "target" || it == "build" || it == ".gradle" }) {
+            return FileState.Unknown
         }
-    }
-
-    private fun isSnapshotExcluded(file: File): Boolean {
-        val relativePath = PathUtil.relativizeToProject(currentBasePath(), file.path)
-        val segments = PathUtil.toSystemIndependentPath(relativePath).split('/')
-        return segments.dropLast(1).any { it == "target" || it == "build" || it == ".gradle" } ||
-            file.length() > MAX_SNAPSHOT_BYTES
-    }
-
-    /** Bound the actual read too: a log may grow after the size check. */
-    private fun readSnapshotText(file: File): String? {
-        if (!file.isFile || isSnapshotExcluded(file)) return null
-        val bytes = file.inputStream().use { it.readNBytes(MAX_SNAPSHOT_BYTES + 1) }
-        if (bytes.size > MAX_SNAPSHOT_BYTES || bytes.any { it == 0.toByte() }) return null
-        return bytes.toString(Charsets.UTF_8)
+        return FileSnapshotStore.read(File(absolute))
     }
 
     // ==================== Document Listener ====================
@@ -260,28 +227,34 @@ open class SessionManager(private val project: Project) : Disposable {
     private val vfsListener = object : VirtualFileListener {
         override fun fileCreated(event: VirtualFileEvent) {
             if (!acceptsChange(event.file)) return
-            onVfsChange(event.file)
             // Record creation event - will be cross-checked with serverEditedFiles later
             // to determine if it's truly AI-created or user-created
             val relPath = PathUtil.relativizeToProject(currentBasePath(), event.file.path)
             if (turns.isEmpty()) {
-                lateAiCreatedFiles.add(relPath)
+                // A preceding deletion or edit makes this a replacement, not proof of absence.
+                if (relPath !in lateVfsChangedFiles) lateAiCreatedFiles.add(relPath)
             } else {
                 turns.values.forEach { it.aiCreatedFiles.add(relPath) }
             }
+            onVfsChange(event.file)
             logger.info("[Turn ${turnNumbers()}] VFS fileCreated: $relPath")
         }
         
         override fun beforeFileDeletion(event: VirtualFileEvent) {
-            captureContentBeforeChange(event.file)
+            captureContentBeforeChange(event.file, event.isFromRefresh)
         }
         
         override fun beforeContentsChange(event: VirtualFileEvent) {
-            captureContentBeforeChange(event.file)
+            captureContentBeforeChange(event.file, event.isFromRefresh)
         }
         
         override fun fileDeleted(event: VirtualFileEvent) {
-            if (acceptsChange(event.file)) onVfsChange(event.file)
+            // The VirtualFile is already invalid here, so classify its path directly.
+            if (changeScope.classify(event.file.path) != ChangeScope.Verdict.TRACK) return
+            val path = PathUtil.relativizeToProject(currentBasePath(), event.file.path)
+            lastKnownFileStates.update(path, FileState.Absent)
+            lateAiCreatedFiles.remove(path)
+            onVfsChange(event.file)
         }
 
         override fun contentsChanged(event: VirtualFileEvent) {
@@ -298,56 +271,18 @@ open class SessionManager(private val project: Project) : Disposable {
     private fun turnNumbers(): String =
         turns.values.map { it.number }.sorted().joinToString(",").ifEmpty { "-" }
 
-    internal fun captureContentBeforeChange(file: VirtualFile?) {
-        if (file == null || !file.isValid || file.isDirectory) return
-        if (!acceptsChange(file)) return
-        if (file.length > MAX_SNAPSHOT_BYTES || isSnapshotExcluded(File(file.path))) return
-        if (file.fileType.isBinary) {
-            logger.info("[Turn ${turnNumbers()}] Skipping binary file: ${file.path}")
-            return
-        }
-
-        val relativePath = PathUtil.relativizeToProject(currentBasePath(), file.path)
-
-        // Capture only for the turns that still need this file: we want the ORIGINAL state before
-        // the first modification in the turn. Captures outside a turn are discarded, exactly like
-        // the old "clear at turn start" behaviour.
-        val pendingTurns = turns.values.filter { !it.capturedBeforeContent.containsKey(relativePath) }
-        if (pendingTurns.isEmpty()) return
-
-        fun record(content: String) {
-            pendingTurns.forEach { it.capturedBeforeContent.putIfAbsent(relativePath, content) }
-        }
-
-        try {
-            // Try VFS first
-            val content = VfsUtil.loadText(file)
-            record(content)
-            logger.info("[Turn ${turnNumbers()}] Captured before content for: $relativePath (${content.length} chars)")
-        } catch (e: Exception) {
-            logger.warn("[Turn ${turnNumbers()}] VfsUtil load failed for $relativePath: ${e.message}. Trying java.io.File...")
-            // Fallback to java.io.File
-            try {
-                val ioFile = File(file.path)
-                if (ioFile.exists()) {
-                    readSnapshotText(ioFile)?.let { record(it) }
-                    logger.info("[Turn ${turnNumbers()}] Captured via java.io.File for: $relativePath")
-                } else {
-                    logger.warn("[Turn ${turnNumbers()}] File not found on disk: $relativePath. Trying LocalHistory...")
-                    // Fallback to LocalHistory (Last known state provided by IDE)
-                    // This handles external deletions where VFS event comes after physical deletion.
-                    val bytes = LocalHistory.getInstance().getByteContent(file) { true }
-                    if (bytes != null && bytes.isNotEmpty() && bytes.size <= MAX_SNAPSHOT_BYTES) {
-                        record(String(bytes, Charsets.UTF_8))
-                        logger.info("[Turn ${turnNumbers()}] Captured via LocalHistory (Latest) for: $relativePath")
-                    } else {
-                        logger.warn("[Turn ${turnNumbers()}] LocalHistory lookup returned null or empty for $relativePath")
-                    }
-                }
-            } catch (ioe: Exception) {
-                logger.error("[Turn ${turnNumbers()}] Failed to capture content for $relativePath", ioe)
-            }
-        }
+    private fun captureContentBeforeChange(file: VirtualFile, fromRefresh: Boolean) {
+        if (!acceptsChange(file) || file.isDirectory) return
+        val path = PathUtil.relativizeToProject(currentBasePath(), file.path)
+        // A second write to a newly created file is not an original. Conversely a failed first
+        // capture still proves existence and must block deletion after a delete/create pair.
+        val pending = turns.values.filter { path !in it.aiCreatedFiles && it.existedBefore.add(path) }
+        if (pending.isEmpty()) return
+        // Refresh runs after an external write: disk already contains the AFTER image. Use the
+        // turn label or the frozen fallback instead of capturing the replacement as an original.
+        if (fromRefresh || file.length > MAX_SNAPSHOT_BYTES || file.fileType.isBinary) return
+        val original = readSnapshot(path) as? FileState.Text ?: return
+        pending.forEach { it.capturedBeforeContent[path] = original.content }
     }
 
     private fun onVfsChange(file: VirtualFile?) {
@@ -397,7 +332,7 @@ open class SessionManager(private val project: Project) : Disposable {
         val number = turnCounter.incrementAndGet()
         val checkout = GitCheckoutBaseline.capture(currentBasePath())
         val state = TurnState(number, createSystemLabel("OpenCode Turn #$number Start"), version, generation, checkout)
-        state.knownAtStart = HashMap(lastKnownFileStates)
+        state.knownAtStart = lastKnownFileStates.snapshot()
         synchronized(scopeLock) {
             if (version != scopeVersion.get() || generation != turnVersion.get()) return false
             turns[sessionId] = state
@@ -437,6 +372,7 @@ open class SessionManager(private val project: Project) : Disposable {
             capturedBeforeContent = HashMap(state.capturedBeforeContent),
             scopeVersion = state.scopeVersion,
             turnVersion = state.turnVersion,
+            existedBefore = state.existedBefore.toSet(),
             gitCheckout = state.gitCheckout
         )
 
@@ -507,11 +443,13 @@ open class SessionManager(private val project: Project) : Disposable {
         if (baseline == null || checkout == null) {
             return processDiffs(serverDiffs, snapshot, extraVfsEvents, extraAiCreatedFiles)
         }
+        if (checkout !is GitCheckoutBaseline.History.Checkout) return emptyList()
 
         logger.info("[Turn #${snapshot.turnNumber}] Checkout detected; comparing against ${checkout.revision}")
         val claims = snapshot.serverEditedFiles.toMutableSet()
         val captured = snapshot.capturedBeforeContent.toMutableMap()
-        val created = snapshot.aiCreatedFiles.toMutableSet()
+        val created = (snapshot.aiCreatedFiles + extraAiCreatedFiles).toMutableSet()
+        val checkoutAbsent = mutableSetOf<String>()
         val adjusted = serverDiffs.associateBy { it.file }.toMutableMap()
         for (path in snapshot.serverEditedFiles) {
             val absolute = absolutePathOf(path) ?: continue
@@ -523,15 +461,19 @@ open class SessionManager(private val project: Project) : Disposable {
                 adjusted.remove(path)
                 continue
             }
-            val file = File(absolute)
-            val after = deriveAfter(path)
-            val checkoutOnly = file.exists() == target.exists && after == target.content
+            val after = readSnapshot(path)
+            if (after == FileState.Unknown) {
+                claims.remove(path)
+                continue
+            }
+            val exists = after is FileState.Text
+            val checkoutOnly = if (target.exists) after == FileState.Text(target.content) else !exists
             if (target == original) {
                 // A -> B -> A may delete/recreate a tracked file. Its VFS creation flag and
                 // server "added" status are not evidence that the agent created a new file.
                 if (target.exists) {
                     created.remove(path)
-                    val status = if (file.exists()) "modified" else "deleted"
+                    val status = if (exists) "modified" else "deleted"
                     adjusted[path] = FileDiff(path, "", 0, 0, status)
                 }
                 continue
@@ -541,11 +483,15 @@ open class SessionManager(private val project: Project) : Disposable {
                 adjusted.remove(path)
                 continue
             }
-            val before = getSnapshotBeforeContent(path, snapshot)
+            val prior = originalState(path, snapshot)
+            val before = (prior as? FileState.Text)?.content
             // VFS/Document baselines normalize CRLF even when Git checks out CRLF bytes.
             val normalizedBefore = before?.let { StringUtil.convertLineSeparators(it) }
-            val cleanOriginal = normalizedBefore == StringUtil.convertLineSeparators(original.content) ||
-                (!original.exists && before == null)
+            val cleanOriginal = if (original.exists) {
+                normalizedBefore == StringUtil.convertLineSeparators(original.content)
+            } else {
+                prior == null && path !in snapshot.existedBefore
+            }
             val capturedAfterCheckout = target.exists &&
                 normalizedBefore == StringUtil.convertLineSeparators(target.content)
             if (!cleanOriginal && !capturedAfterCheckout) {
@@ -558,11 +504,14 @@ open class SessionManager(private val project: Project) : Disposable {
             captured[path] = target.content
             created.remove(path)
             val status = when {
-                !file.exists() -> "deleted"
+                !exists -> "deleted"
                 !target.exists -> "added"
                 else -> "modified"
             }
-            if (status == "added") created.add(path)
+            if (status == "added") {
+                created.add(path)
+                checkoutAbsent.add(path)
+            }
             adjusted[path] = FileDiff(path, "", 0, 0, status)
         }
         val rebased = snapshot.copy(
@@ -571,7 +520,7 @@ open class SessionManager(private val project: Project) : Disposable {
             aiCreatedFiles = created
         )
         if (baseline.latestCheckout() != checkout || !isCurrentTurn(snapshot)) return emptyList()
-        val entries = processDiffs(adjusted.values.toList(), rebased, extraVfsEvents, extraAiCreatedFiles)
+        val entries = processDiffs(adjusted.values.toList(), rebased, extraVfsEvents, emptySet(), checkoutAbsent)
         if (baseline.latestCheckout() != checkout) {
             entries.forEach { pendingDiffs.remove(it.file, it) }
             return emptyList()
@@ -580,248 +529,55 @@ open class SessionManager(private val project: Project) : Disposable {
     }
 
     private fun processDiffs(
-        serverDiffs: List<FileDiff>, 
-        snapshot: TurnSnapshot, 
-        extraVfsEvents: Set<String> = emptySet(),
-        extraAiCreatedFiles: Set<String> = emptySet()
+        serverDiffs: List<FileDiff>,
+        snapshot: TurnSnapshot,
+        extraVfsEvents: Set<String>,
+        extraAiCreatedFiles: Set<String>,
+        checkoutAbsent: Set<String> = emptySet()
     ): List<DiffEntry> {
         val version = snapshot.scopeVersion ?: scopeVersion.get()
         val generation = snapshot.turnVersion ?: turnVersion.get()
-        if (version != scopeVersion.get() || generation != turnVersion.get()) return emptyList()
-        logger.info("[Turn #${snapshot.turnNumber}] Processing diffs (Server: ${serverDiffs.size})")
-        logger.info("[Turn #${snapshot.turnNumber}] Snapshot state:")
-        logger.info("[Turn #${snapshot.turnNumber}]   vfsChangedFiles: ${snapshot.vfsChangedFiles}")
-        logger.info("[Turn #${snapshot.turnNumber}]   serverEditedFiles: ${snapshot.serverEditedFiles}")
-        logger.info("[Turn #${snapshot.turnNumber}]   aiCreatedFiles: ${snapshot.aiCreatedFiles}")
-        logger.info("[Turn #${snapshot.turnNumber}]   userEditedFiles: ${snapshot.userEditedFiles}")
-        logger.info("[Turn #${snapshot.turnNumber}]   capturedBeforeContent keys: ${snapshot.capturedBeforeContent.keys}")
-        logger.info("[Turn #${snapshot.turnNumber}]   extraVfsEvents: $extraVfsEvents")
-        logger.info("[Turn #${snapshot.turnNumber}]   extraAiCreatedFiles: $extraAiCreatedFiles")
-
-        // The v2 wire carries no "after" content, so the working tree is the source of truth.
-        // Read each file at most once per pipeline run.
-        val afterByFile = HashMap<String, String>()
-        fun resolveAfter(file: String): String = afterByFile.getOrPut(file) { deriveAfter(file) }
-
-        // Files a git operation rewrote are not agent edits. The server may still report them (its
-        // diff is a plain working-tree comparison), so they are dropped before anything else.
-        val gitTouchedKeys = changeScope.gitTouchedPaths()
-            .map { PathUtil.relativizeToProject(currentBasePath(), it) }
-            .toSet()
-
-        val scopedServerDiffs = serverDiffs.filter { diff ->
-            when {
-                !isOwnedChange(diff.file) -> {
-                    logger.info("[Scope] ${diff.file} -> SKIP: outside this project")
-                    false
-                }
-                diff.file in gitTouchedKeys -> {
-                    logger.info("[Git] ${diff.file} -> SKIP: rewritten by a git operation")
-                    false
-                }
-                diff.file !in snapshot.serverEditedFiles -> {
-                    logger.info("[Scope] ${diff.file} -> SKIP: no current-turn agent edit claim")
-                    false
-                }
-                else -> true
-            }
+        if (!isCurrentTurn(snapshot)) return emptyList()
+        val gitTouched = changeScope.gitTouchedPaths().mapTo(mutableSetOf()) {
+            PathUtil.relativizeToProject(currentBasePath(), it)
         }
-
-        // 0. Pre-Filter: Detect and discard "Stale No-Op" Server Diffs
-        // If Server returns a diff that results in NO CHANGE (Before == After),
-        // but VFS detected a physical change, it means the Server Diff is stale/wrong.
-        // We discard it so that the Rescue logic (Step 1) can generate a correct Synthetic Diff from disk.
-        val validServerDiffs = scopedServerDiffs.filter { diff ->
-            val file = diff.file
-            val isVfsTouched = file in snapshot.vfsChangedFiles || 
-                              file in snapshot.aiCreatedFiles || 
-                              file in snapshot.capturedBeforeContent.keys ||
-                              file in extraVfsEvents ||
-                              file in extraAiCreatedFiles
-
-            if (!isVfsTouched) return@filter true // Keep purely server-side diffs (no VFS conflict)
-
-            // Resolve before content using the diff as hint
-            val before = resolveBeforeContent(file, diff, snapshot)
-            val after = resolveAfter(file)
-
-            if (before != null && before == after) {
-                logger.warn("[PreFilter] $file -> DISCARD: Server diff implies no change (len=${before.length}), but VFS changed. Triggering Rescue.")
-                return@filter false
+        val reported = serverDiffs.associateBy { it.file }
+        // Start from this turn's claims. Neither a late refresh nor an old wire diff is a claim.
+        val filteredEntries = snapshot.serverEditedFiles.mapNotNull { path ->
+            if (!isOwnedChange(path) || path in gitTouched || path in snapshot.userEditedFiles) return@mapNotNull null
+            val wire = reported[path]
+            val created = path in snapshot.aiCreatedFiles || path in extraAiCreatedFiles
+            if (wire == null) {
+                if (path.startsWith(".idea/") || path.contains("idea-sandbox")) return@mapNotNull null
+                if (!created && path !in snapshot.vfsChangedFiles && path !in extraVfsEvents &&
+                    path !in snapshot.capturedBeforeContent) return@mapNotNull null
             }
-            true
-        }
-
-        // 1. VFS Rescue: Find files changed/deleted locally but missed by Server
-        // Only rescue files explicitly attributed to the agent in this turn.
-        val rescueCandidates = snapshot.vfsChangedFiles + snapshot.capturedBeforeContent.keys + extraVfsEvents
-        val serverFileNames = validServerDiffs.map { it.file }.toSet()
-
-        val vfsMissing = rescueCandidates.filter { vfsFile ->
-            // A cached before-image and a missing file also occur after checkout. Neither VFS
-            // activity nor deletion alone establishes that the agent edited this file.
-            if (vfsFile !in snapshot.serverEditedFiles) {
-                logger.info("[Rescue] $vfsFile -> SKIP: No current-turn agent edit claim")
-                return@filter false
+            val after = readSnapshot(path)
+            if (after == FileState.Unknown) return@mapNotNull null
+            // A file may have been recreated or removed since the server produced the diff.
+            if (wire != null && wire.deleted != (after == FileState.Absent)) return@mapNotNull null
+            val original = if (path in checkoutAbsent) FileState.Absent else originalState(path, snapshot)
+            val before = (original as? FileState.Text)?.content
+            val addition = after is FileState.Text && created && wire?.newFile != false &&
+                (original == FileState.Absent || (original == null && path !in snapshot.existedBefore))
+            if (before == null && !addition && (wire == null || after == FileState.Absent)) return@mapNotNull null
+            if (after is FileState.Text && before == after.content) return@mapNotNull null
+            val status = when {
+                after == FileState.Absent -> "deleted"
+                addition -> "added"
+                else -> "modified"
             }
-            // Skip if Server already returned this file
-            if (vfsFile in serverFileNames) {
-                logger.info("[Rescue] $vfsFile -> SKIP: Already in server diffs")
-                return@filter false
-            }
-
-            // Files outside the project and files a git operation rewrote are never agent edits.
-            if (!isOwnedChange(vfsFile)) {
-                logger.info("[Rescue] $vfsFile -> SKIP: Outside this project")
-                return@filter false
-            }
-            if (vfsFile in gitTouchedKeys) {
-                logger.info("[Rescue] $vfsFile -> SKIP: Rewritten by a git operation")
-                return@filter false
-            }
-
-            // Skip IDE internal files
-            if (vfsFile.startsWith(".idea/") || vfsFile.contains("idea-sandbox")) {
-                logger.info("[Rescue] $vfsFile -> SKIP: IDE internal file")
-                return@filter false
-            }
-
-            // CRITICAL: Skip if user edited this file - user operations should NOT be rescued as AI diffs
-            if (vfsFile in snapshot.userEditedFiles) {
-                logger.info("[Rescue] $vfsFile -> SKIP: User edited this file")
-                return@filter false
-            }
-
-            val absPath = PathUtil.resolveToSystemIndependentPath(currentBasePath(), vfsFile) ?: return@filter false
-            val exists = File(absPath).exists()
-
-            // Determine if this is truly an AI operation by checking various signals
-            val isServerClaimed = vfsFile in snapshot.serverEditedFiles
-            val isVfsCreated = vfsFile in snapshot.aiCreatedFiles || vfsFile in extraAiCreatedFiles
-            // Check if we can resolve the before content (from Capture, LocalHistory, or KnownState)
-            val hasCapturedBefore = getSnapshotBeforeContent(vfsFile, snapshot) != null
-
-            // Rescue conditions (conservative, requires evidence of AI involvement):
-            //
-            // For DELETION (!exists), a current-turn server claim is required above.
-            // Captured content supplies the before-image; it is not evidence of AI involvement.
-            //
-            // For CREATION (exists && isVfsCreated):
-            //   - MUST have Server claim (session.step.ended files[]) to distinguish from user-created files
-            //   - VFS alone cannot tell us if AI or User created the file
-            //
-            val shouldRescue = when {
-                // Case 1: Deletion with captured content - safe to rescue
-                !exists && hasCapturedBefore -> {
-                    logger.info("[Rescue] $vfsFile -> RESCUE: Deleted + Has captured content (${snapshot.capturedBeforeContent[vfsFile]?.length} chars)")
-                    true
-                }
-                // Case 2: Deletion with Server claim - safe to rescue
-                !exists && isServerClaimed -> {
-                    logger.info("[Rescue] $vfsFile -> RESCUE: Deleted + Server claimed")
-                    true
-                }
-                // Case 3: Creation with BOTH VFS and Server claim - safe to rescue
-                exists && isVfsCreated && isServerClaimed -> {
-                    logger.info("[Rescue] $vfsFile -> RESCUE: Created (VFS) + Server claimed")
-                    true
-                }
-                // Case 4: Modification (Exists + Server Claimed + NOT Created)
-                // This covers the case where Server edited the file, we saw the VFS change, 
-                // but Server API failed to return a diff.
-                exists && !isVfsCreated && isServerClaimed -> {
-                     logger.info("[Rescue] $vfsFile -> RESCUE: Modified + Server claimed")
-                     true
-                }
-                // Default: Not enough evidence, skip
-                else -> {
-                    logger.info("[Rescue] $vfsFile -> SKIP: Insufficient AI affinity (exists=$exists, serverClaimed=$isServerClaimed, vfsCreated=$isVfsCreated, hasCaptured=$hasCapturedBefore)")
-                    false
-                }
-            }
-            shouldRescue
-        }.toSet()
-
-        logger.info("[Turn #${snapshot.turnNumber}] Rescue candidates: $vfsMissing")
-
-        val allDiffs = validServerDiffs + vfsMissing.mapNotNull { createSyntheticDiff(it, snapshot) }
-        
-        if (allDiffs.isEmpty()) {
-            logger.info("[Turn #${snapshot.turnNumber}] No diffs after rescue.")
-            return emptyList()
-        }
-
-        // 2. Resolve Content & Create Entries
-        val entries = allDiffs.map { diff ->
-            val resolvedBefore = resolveBeforeContent(diff.file, diff, snapshot)
             DiffEntry(
-                file = diff.file,
-                diff = diff,
-                hasUserEdits = diff.file in snapshot.userEditedFiles,
-                isCreatedExplicitly = diff.file in snapshot.aiCreatedFiles,
-                resolvedBefore = resolvedBefore,
-                resolvedAfter = resolveAfter(diff.file),
+                file = path,
+                diff = wire?.takeIf { it.status == status } ?: FileDiff(path, "", 0, 0, status),
+                isCreatedExplicitly = addition,
+                resolvedBefore = if (addition) "" else before,
+                resolvedAfter = (after as? FileState.Text)?.content.orEmpty(),
                 scopeVersion = version
             )
         }
 
-        // 3. Filtering (Safety, Content & Server Consistency)
-        val filteredEntries = entries.filter { entry ->
-            val file = entry.file
-            val before = entry.beforeContent
-            val after = entry.resolvedAfter
-
-            // A. User Safety (Highest Priority)
-            // If the user edited the file during this turn, we MUST NOT show the AI's diff
-            // to avoid overwriting user work or showing confusing conflict states.
-            if (entry.hasUserEdits) {
-                logger.info("[DiffFilter] $file -> SKIP: User edited this file.")
-                return@filter false
-            }
-
-            // A.2 Binary files: a text diff would show decoded bytes as garbage.
-            val absolutePath = absolutePathOf(file)
-            if (absolutePath != null && isBinaryFile(absolutePath)) {
-                logger.info("[DiffFilter] $file -> SKIP: Binary file.")
-                return@filter false
-            }
-
-            // B. Server Consistency Check (Prevent Stale Diffs)
-            // Server API may return stale/cached diffs from previous turns.
-            // CRITICAL RULE: Diffs from Server API MUST have a corresponding session.step.ended event OR be a VFS Rescue.
-            //
-            // Why: serverEditedFiles contains real-time SSE events for THIS turn.
-            // If Server API returns a diff without SSE claim, it's stale data from a previous turn.
-            //
-            // This also applies to synthetic diffs: VFS events can originate from checkout,
-            // delayed refresh, or external tools and do not establish agent involvement.
-            val isServerClaimed = file in snapshot.serverEditedFiles
-            val isVfsTouched = file in snapshot.vfsChangedFiles || 
-                              file in snapshot.aiCreatedFiles || 
-                              file in snapshot.capturedBeforeContent.keys ||
-                              file in extraVfsEvents
-            
-            if (!isServerClaimed) {
-                logger.info("[DiffFilter] $file -> SKIP: No current-turn agent edit claim.")
-                return@filter false
-            }
-
-            // C. Content Filter (Ghost Diffs)
-            // If the resolved content is identical, there's nothing to accept/reject.
-            // This filters out "noise" where VFS triggered but content didn't actually change,
-            // or where Server sent a diff that matches current state.
-            val deletedKnownFile = entry.diff.deleted && entry.resolvedBefore != null &&
-                absolutePath != null && !File(absolutePath).exists()
-            if (before == after && !deletedKnownFile && !entry.isNewFile) {
-                logger.info("[DiffFilter] $file -> SKIP: Identical content (len=${before.length}).")
-                return@filter false
-            }
-
-            logger.info("[DiffFilter] $file -> SHOW: Changed (B:${before.length} -> A:${after.length}, serverClaimed=$isServerClaimed, vfsTouched=$isVfsTouched)")
-            true
-        }
-
-        // 4. Publish only new review snapshots. Concurrent sessions can report the same edit;
+        // Publish only new review snapshots. Concurrent sessions can report the same edit;
         // keep the original entry identity so an already open review remains actionable.
         return synchronized(scopeLock) {
             if (version != scopeVersion.get() || generation != turnVersion.get()) return emptyList()
@@ -844,81 +600,6 @@ open class SessionManager(private val project: Project) : Disposable {
     }
 
     /**
-     * Create a synthetic FileDiff for a file that VFS detected but Server didn't return.
-     * This is the "Rescue" mechanism for files that the Server API missed.
-     *
-     * v2 carries no before/after content and no patch for rescued files, so the returned diff is
-     * classified from `File.exists()` (+ VFS creation evidence) and content is re-derived by the
-     * caller from local snapshots and the working tree.
-     */
-    private fun createSyntheticDiff(relativePath: String, snapshot: TurnSnapshot): FileDiff? {
-        logger.info("[SyntheticDiff] Creating for: $relativePath")
-
-        val absPath = PathUtil.resolveToSystemIndependentPath(currentBasePath(), relativePath)
-        if (absPath == null) {
-            logger.info("[SyntheticDiff] $relativePath -> SKIP: Cannot resolve path")
-            return null
-        }
-
-        val file = File(absPath)
-        val fileExists = file.exists()
-
-        val afterContent = deriveAfter(relativePath)
-
-        var beforeContent = getSnapshotBeforeContent(relativePath, snapshot)
-        logger.info("[SyntheticDiff] $relativePath -> beforeContent from snapshot: ${beforeContent?.let { "${it.length} chars" } ?: "null"}")
-
-        if (beforeContent == null) {
-            // Determine what to do based on the scenario
-            val isServerClaimed = relativePath in snapshot.serverEditedFiles
-            val isVfsCreated = relativePath in snapshot.aiCreatedFiles
-
-            when {
-                // New file created by AI (VFS + Server confirm): before should be empty
-                isVfsCreated && isServerClaimed -> {
-                    logger.info("[SyntheticDiff] $relativePath -> New file (VFS + Server), before = empty")
-                    beforeContent = ""
-                }
-                // File deleted but no captured content: we CANNOT rescue safely
-                // because we don't know what the original content was.
-                // NOTE: This case should NOT happen if Rescue logic is correct,
-                // because we only rescue deletions when we HAVE captured content.
-                !fileExists -> {
-                    logger.warn("[SyntheticDiff] $relativePath -> SKIP: Deleted but no captured before content (this should not happen)")
-                    return null
-                }
-                // File exists but we don't know the before state: skip to be safe
-                else -> {
-                    logger.info("[SyntheticDiff] $relativePath -> SKIP: Unknown before state (exists=$fileExists, serverClaimed=$isServerClaimed, vfsCreated=$isVfsCreated)")
-                    return null
-                }
-            }
-        }
-
-        val finalBefore = beforeContent
-
-        // Final sanity check: if before == after, no point creating this diff
-        if (finalBefore == afterContent && fileExists && relativePath !in snapshot.aiCreatedFiles) {
-            logger.info("[SyntheticDiff] $relativePath -> SKIP: before == after (no change)")
-            return null
-        }
-
-        // Classify the change: the server never reported this file, so derive the status from disk.
-        // "added" only when the file is VFS-new AND nothing existed before it, so that the status
-        // stays consistent with `resolveBeforeContent` (a Replace must remain a modification).
-        val status = when {
-            !fileExists -> "deleted"
-            finalBefore.isEmpty() && relativePath in snapshot.aiCreatedFiles -> "added"
-            else -> "modified"
-        }
-
-        logger.info("[SyntheticDiff] $relativePath -> CREATED: status=$status, before=${finalBefore.length} chars, after=${afterContent.length} chars")
-        // No patch and no line counts exist for a locally rescued change; content is re-derived
-        // from the snapshot and the working tree by `getProcessedDiffs`.
-        return FileDiff(relativePath, "", 0, 0, status)
-    }
-
-    /**
      * Process incoming diffs using a turn snapshot.
      *
      * Kept as a thin test/back-compat seam over [getProcessedDiffs]; production code calls
@@ -929,39 +610,29 @@ open class SessionManager(private val project: Project) : Disposable {
         return getProcessedDiffs(serverDiffs, snapshot)
     }
 
-    /**
-     * Try to retrieve the "Before" content from the snapshot using all available sources.
-     * Order:
-     * 1. Pre-emptively Captured Content (Physical)
-     * 2. LocalHistory Baseline (Time-based)
-     * 3. Known State (Memory)
-     */
-    fun getSnapshotBeforeContent(relativePath: String, snapshot: TurnSnapshot): String? {
-        val absPath = PathUtil.resolveToSystemIndependentPath(currentBasePath(), relativePath)
-
-        // 1. Captured Content (Highest Priority)
-        snapshot.capturedBeforeContent[relativePath]?.let {
-            return it
-        }
-        
-        // Note: We deliberately DO NOT check live capturedBeforeContent here.
-        // Isolation requires we stick to the snapshot. Late events belong to the next turn.
-
-        // 2. LocalHistory Baseline
-        if (snapshot.baselineLabel != null && absPath != null) {
+    /** Null means no evidence. Unknown means evidence exists but cannot safely be used. */
+    private fun originalState(path: String, snapshot: TurnSnapshot): FileState? {
+        fun checked(text: String) = if (FileSnapshotStore.validText(text)) FileState.Text(text) else FileState.Unknown
+        snapshot.capturedBeforeContent[path]?.let { return checked(it) }
+        val absolute = absolutePathOf(path)
+        if (snapshot.baselineLabel != null && absolute != null) {
             try {
-                snapshot.baselineLabel.getByteContent(absPath)?.let {
-                    return String(it.bytes, Charsets.UTF_8)
+                snapshot.baselineLabel.getByteContent(absolute)?.let { content ->
+                    if (content.isDirectory) return FileState.Unknown
+                    // IDEA 242 also returns ByteContent(false, null) for a path missing at
+                    // label time. This is no text evidence; still consult the frozen cache.
+                    val bytes = content.bytes ?: return@let
+                    val text = FileSnapshotStore.decode(bytes) ?: return FileState.Unknown
+                    return checked(text)
                 }
             } catch (e: Exception) {
-                logger.info("[Turn #${snapshot.turnNumber}] LocalHistory lookup failed for $relativePath: ${e.message}")
+                logger.debug("[Turn #${snapshot.turnNumber}] LocalHistory lookup failed for $path", e)
+                return snapshot.knownFileStates[path]?.let(::checked) ?: FileState.Unknown
             }
         }
-
-        // 3. Known State
-        return snapshot.knownFileStates[relativePath]
+        return snapshot.knownFileStates[path]?.let(::checked)
     }
-    
+
     /**
      * VFS changes seen after the last turn ended (late refresh hints).
      *
@@ -973,7 +644,7 @@ open class SessionManager(private val project: Project) : Disposable {
     fun getLiveAiCreatedFiles(): Set<String> = lateAiCreatedFiles.toSet()
     
     fun getKnownFilePaths(): Set<String> {
-        return lastKnownFileStates.keys.filter { isOwnedChange(it) }.toSet()
+        return lastKnownFileStates.snapshot().keys.filter { isOwnedChange(it) }.toSet()
     }
 
     fun updateKnownState(files: List<String>, expectedVersion: Int? = null, expectedTurnVersion: Int? = null) {
@@ -985,91 +656,22 @@ open class SessionManager(private val project: Project) : Disposable {
                 logger.debug("[Scope] Ignoring known state outside the project: $rawPath")
                 return@forEach
             }
-            val absPath = PathUtil.resolveToSystemIndependentPath(currentBasePath(), rawPath)
-            if (absPath != null) {
-                val file = File(absPath)
-                if (file.exists() && file.isFile) {
-                    val relativePath = PathUtil.relativizeToProject(currentBasePath(), absPath)
-                    try {
-                        val content = readSnapshotText(file)
-                        // Ensure we store using the canonical relative path key
-                        synchronized(scopeLock) {
-                            if (!isCurrentScope(version) || generation != turnVersion.get()) return
-                            if (content == null) {
-                                lastKnownFileStates.remove(relativePath)
-                            } else {
-                                lastKnownFileStates[relativePath] = content
-                            }
-                        }
-                        logger.debug("[Turn ${turnNumbers()}] Known state refreshed for $relativePath (cached=${content != null})")
-                    } catch (e: Exception) {
-                        logger.warn("[Turn ${turnNumbers()}] Failed to update known state for $relativePath: ${e.message}")
-                    }
-                }
+            val absolute = absolutePathOf(rawPath) ?: return@forEach
+            val path = PathUtil.relativizeToProject(currentBasePath(), absolute)
+            val state = readSnapshot(absolute)
+            synchronized(scopeLock) {
+                if (!isCurrentScope(version) || generation != turnVersion.get()) return
+                lastKnownFileStates.update(path, state)
             }
         }
     }
 
-    /**
-     * Resolve the "before" content for a file using a snapshot's baseline.
-     *
-     * v2 carries no `before` content on the wire, so the previous state can only come from local
-     * snapshots:
-     * 1. `status == "added"` -> the file did not exist before this turn, so before is empty.
-     * 2. Captured content / LocalHistory baseline / known state.
-     * 3. `status == "deleted"` with nothing captured -> the file may still be on disk in a race, read it.
-     * 4. Otherwise nothing is known about the previous state -> empty.
-     */
+    @VisibleForTesting
     fun resolveBeforeContent(relativePath: String, diff: FileDiff, snapshot: TurnSnapshot): String? {
-        val absPath = PathUtil.resolveToSystemIndependentPath(currentBasePath(), relativePath)
-
-        // 1. Server status says the file was created in this turn: nothing existed before it.
-        if (diff.newFile) {
-            logger.info("[Turn #${snapshot.turnNumber}] Server status=added: $relativePath. Forcing before to empty.")
-            return ""
-        }
-
-        // 2. Try to get content from snapshot sources (Capture, LocalHistory, KnownState)
-        getSnapshotBeforeContent(relativePath, snapshot)?.let {
-            logger.info("[Turn #${snapshot.turnNumber}] Resolved before content for $relativePath from snapshot (${it.length} chars)")
-            return it
-        }
-
-        // 3. Deleted with no captured content: read the disk only when the file is still present.
-        if (diff.deleted && absPath != null) {
-            try {
-                val file = File(absPath)
-                if (file.exists()) {
-                    logger.info("[Turn #${snapshot.turnNumber}] Server status=deleted but file still on disk. Using disk content as before.")
-                    return file.readText()
-                }
-            } catch (e: Exception) {
-                logger.warn("[Turn #${snapshot.turnNumber}] Failed to read disk fallback for $relativePath", e)
-            }
-        }
-
-        // 4. Nothing is known about the previous state. Return null (not "") so callers can tell
-        // "unknown" apart from a legitimately empty file and refuse destructive operations.
-        logger.info("[Turn #${snapshot.turnNumber}] No before content could be resolved for $relativePath")
-        return null
-    }
-
-    /**
-     * Read a file's current on-disk content, the v2 source of truth for the diff "after" side.
-     *
-     * @return the file content, or an empty string when the file is missing or unreadable
-     *         (a deleted file therefore reports an empty "after").
-     */
-    private fun deriveAfter(relativePath: String): String {
-        val absPath = PathUtil.resolveLiteralPath(currentBasePath(), relativePath) ?: return ""
-        val file = File(absPath)
-        if (!file.exists() || !file.isFile) return ""
-        return try {
-            file.readText()
-        } catch (e: Exception) {
-            logger.warn("[SessionManager] Failed to read disk content for $relativePath: ${e.message}")
-            ""
-        }
+        val original = originalState(relativePath, snapshot)
+        if (original == null && diff.newFile && relativePath in snapshot.aiCreatedFiles &&
+            relativePath in snapshot.serverEditedFiles && relativePath !in snapshot.existedBefore) return ""
+        return (original as? FileState.Text)?.content
     }
 
     // ==================== Accept/Reject Operations ====================
@@ -1080,7 +682,7 @@ open class SessionManager(private val project: Project) : Disposable {
     fun acceptDiff(entry: DiffEntry, onComplete: ((Boolean) -> Unit)? = null) {
         val path = entry.file
         val (basePath, version) = synchronized(scopeLock) {
-            if (!isCurrentScope(entry.scopeVersion) || pendingDiffs[path] !== entry) {
+            if (!entry.canApply || !isCurrentScope(entry.scopeVersion) || pendingDiffs[path] !== entry) {
                 onComplete?.let { cb -> ApplicationManager.getApplication().invokeLater { cb(false) } }
                 return
             }
@@ -1102,7 +704,8 @@ open class SessionManager(private val project: Project) : Disposable {
                 if (file != null && root != null) {
                     // Check the snapshot after the potentially slow index scan, immediately before add.
                     val staging = GitStageService {
-                        val matches = if (entry.diff.deleted) !file.exists() else file.readText() == entry.resolvedAfter
+                        val expected = if (entry.diff.deleted) FileState.Absent else FileState.Text(entry.resolvedAfter)
+                        val matches = FileSnapshotStore.read(file) == expected
                         matches && !project.isDisposed && isCurrentScope(version) && pendingDiffs[path] === entry &&
                             PathUtil.checkedPath(workspaceRoots(), absolutePath) == target
                     }
@@ -1149,6 +752,7 @@ open class SessionManager(private val project: Project) : Disposable {
 
     private fun rejectChecked(entry: DiffEntry, version: Int, absolute: String, target: Path): Boolean {
         val path = entry.file
+        if (!entry.canApply || !FileSnapshotStore.validText(entry.beforeContent)) return false
         val fs = LocalFileSystem.getInstance()
         val vf = fs.refreshAndFindFileByPath(absolute)
         fun stillCurrent(): Boolean {
@@ -1160,7 +764,8 @@ open class SessionManager(private val project: Project) : Disposable {
         fun finish() = synchronized(scopeLock) {
             if (!stillCurrent()) return@synchronized
             pendingDiffs.remove(path, entry)
-            if (entry.isNewFile) lastKnownFileStates.remove(path) else lastKnownFileStates[path] = entry.beforeContent
+            val original = if (entry.isNewFile) FileState.Absent else FileState.Text(entry.beforeContent)
+            lastKnownFileStates.update(PathUtil.relativizeToProject(currentBasePath(), absolute), original)
         }
 
         if (entry.diff.deleted) {
@@ -1335,5 +940,6 @@ data class TurnSnapshot(
     val capturedBeforeContent: Map<String, String> = emptyMap(),
     val scopeVersion: Int? = null,
     val turnVersion: Int? = null,
-    val gitCheckout: GitCheckoutBaseline? = null
+    val gitCheckout: GitCheckoutBaseline? = null,
+    val existedBefore: Set<String> = emptySet()
 )

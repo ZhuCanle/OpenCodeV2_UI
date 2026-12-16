@@ -157,16 +157,12 @@ class OpenCodeLogicTest {
         assertEquals("new", entry.resolvedAfter)
     }
 
-    /**
-     * A server `status = "added"` must force an empty before, even if a stale capture exists for the
-     * path: reading the freshly written on-disk content as "before" would collapse the diff.
-     */
     @Test
-    fun addedStatusResolvesEmptyBeforeEvenWithStaleCapture() {
+    fun replacementKeepsTheCapturedOriginalDespiteAddedStatus() {
         writeFile("new.kt", "fun new() {}")
         startTurn()
+        runner.sessionManager.simulateCapture("new.kt", "original")
         runner.sessionManager.simulateFileCreation("new.kt")
-        runner.sessionManager.simulateCapture("new.kt", "SHOULD_NOT_BE_USED")
 
         stepEnded("msg-2", listOf("new.kt"))
         server.setCurrentDiffResponse(diffJson("new.kt", "added"))
@@ -174,9 +170,9 @@ class OpenCodeLogicTest {
 
         runner.awaitDiffs(1)
         val entry = runner.lastShown().single { it.file == "new.kt" }
-        assertEquals("", entry.beforeContent)
+        assertEquals("original", entry.beforeContent)
         assertEquals("fun new() {}", entry.resolvedAfter)
-        assertTrue("VFS creation + server 'added' must classify as a new file", entry.isNewFile)
+        assertFalse(entry.isNewFile)
     }
 
     /** Turn isolation: a later chat-only turn must not re-surface the previous turn's diff. */

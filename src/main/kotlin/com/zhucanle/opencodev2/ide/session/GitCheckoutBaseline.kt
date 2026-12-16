@@ -6,7 +6,6 @@ import com.intellij.util.concurrency.AppExecutorUtil
 import com.zhucanle.opencodev2.ide.util.PathUtil
 
 import java.io.File
-import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
 
 /** Git identity at turn start. Worktrees have their own git directory and HEAD reflog. */
@@ -16,24 +15,33 @@ data class GitCheckoutBaseline(
     val revision: String,
     val reflogOffset: Long
 ) {
-    internal data class Checkout(val revision: String, val offset: Long)
+    internal sealed interface History {
+        data object Unknown : History
+        data class Checkout(val revision: String, val offset: Long) : History
+    }
     internal data class TreeFile(val exists: Boolean, val content: String)
 
     /** Reads only records appended during this turn, distinguishing checkout/switch from commit. */
-    internal fun latestCheckout(): Checkout? = try {
+    internal fun latestCheckout(): History? = try {
         val log = File(gitDirectory, "logs/HEAD")
-        if (!log.isFile || log.length() <= reflogOffset) {
+        if (log.length() < reflogOffset) {
+            History.Unknown
+        } else if (log.length() == reflogOffset) {
             null
         } else {
-            RandomAccessFile(log, "r").use { input ->
-                input.seek(reflogOffset)
-                var checkout: Checkout? = null
-                while (true) {
-                    val line = input.readLine() ?: break
+            log.inputStream().use { input ->
+                input.channel.position(reflogOffset)
+                val bytes = input.readNBytes(FileSnapshotStore.MAX_SNAPSHOT_BYTES + 1)
+                if (bytes.size > FileSnapshotStore.MAX_SNAPSHOT_BYTES) return@use History.Unknown
+                var checkout: History.Checkout? = null
+                var offset = reflogOffset
+                // Map bytes one-to-one: author names need not be UTF-8.
+                for (line in bytes.toString(Charsets.ISO_8859_1).splitToSequence('\n')) {
+                    offset += line.length + 1
                     if (!line.substringAfter('\t', "").startsWith("checkout: moving from ")) continue
                     val target = line.substringBefore('\t').split(' ').getOrNull(1) ?: continue
                     if (target.matches(Regex("[0-9a-f]{40,64}"))) {
-                        checkout = Checkout(target, input.filePointer)
+                        checkout = History.Checkout(target, offset)
                     }
                 }
                 checkout
@@ -41,7 +49,7 @@ data class GitCheckoutBaseline(
         }
     } catch (e: Exception) {
         logger.warn("[Git] Could not read checkout history for $root", e)
-        null
+        History.Unknown
     }
 
     /** Null means unreadable or non-text; a missing tree entry is a known absent file. */
@@ -72,8 +80,9 @@ data class GitCheckoutBaseline(
         while (directory != null && PathUtil.isUnder(root, directory.path)) {
             val attributes = File(directory, ".gitattributes")
             val original = readFile(commit, attributes.path, filtered = false) ?: return false
-            if (original.exists != attributes.isFile) return false
-            if (attributes.isFile && StringUtil.convertLineSeparators(attributes.readText()) !=
+            val current = FileSnapshotStore.read(attributes)
+            if (current == FileState.Unknown || original.exists != (current is FileState.Text)) return false
+            if (current is FileState.Text && StringUtil.convertLineSeparators(current.content) !=
                 StringUtil.convertLineSeparators(original.content)) return false
             directory = directory.parentFile
         }
@@ -107,12 +116,12 @@ data class GitCheckoutBaseline(
             builder.environment()["GIT_OPTIONAL_LOCKS"] = "0"
             val process = builder.start()
             process.outputStream.close()
-            val output = AppExecutorUtil.getAppExecutorService().submit<ByteArray> {
-                process.inputStream.use { it.readBytes() }
+            val output = AppExecutorUtil.getAppExecutorService().submit<String?> {
+                process.inputStream.use(FileSnapshotStore::readUtf8)
             }
             try {
                 if (!process.waitFor(5, TimeUnit.SECONDS) || process.exitValue() != 0) null
-                else output.get(1, TimeUnit.SECONDS).toString(Charsets.UTF_8)
+                else output.get(1, TimeUnit.SECONDS)
             } finally {
                 if (process.isAlive) process.destroyForcibly()
                 output.cancel(true)

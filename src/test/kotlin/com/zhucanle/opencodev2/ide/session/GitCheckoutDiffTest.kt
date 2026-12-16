@@ -78,6 +78,24 @@ class GitCheckoutDiffTest {
     private val changed = FileDiff("changed.txt", "", 1, 1, "modified")
 
     @Test
+    fun oversizedReflogCannotBeTreatedAsProofOfNoCheckout() {
+        manager.onTurnStart("session")
+        File(root, "changed.txt").appendText("AI edit\n")
+        File(root, ".git/logs/HEAD").appendText("x".repeat(1024 * 1024 + 1))
+        assertTrue(manager.getProcessedDiffs(listOf(changed), finish()).isEmpty())
+    }
+
+    @Test
+    fun oversizedGitContentIsUnknownEvenWhenTheWorkingFileIsSmall() {
+        val file = File(root, "changed.txt")
+        file.writeText("x".repeat(1024 * 1024 + 1))
+        git("commit", "-am", "Large baseline")
+        file.writeText("small")
+        val baseline = checkNotNull(GitCheckoutBaseline.capture(root.path))
+        assertTrue(baseline.readFile(baseline.revision, file.path) == null)
+    }
+
+    @Test
     fun checkoutOnlyChangesAreNotAgentDiffsEvenWhenClaimedByServer() {
         manager.onTurnStart("session")
         git("switch", "target")

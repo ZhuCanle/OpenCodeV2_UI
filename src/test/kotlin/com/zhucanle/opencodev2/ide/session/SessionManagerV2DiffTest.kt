@@ -107,11 +107,57 @@ class SessionManagerV2DiffTest {
         capturedBeforeContent = capturedBefore
     )
 
-    /**
-     * A `status = "added"` file must always report an empty "before", even when a snapshot happens
-     * to hold content for that path. Reading the newly written on-disk content as "before" would
-     * collapse the diff into a no-op.
-     */
+    @Test
+    fun lateCreationRequiresACurrentClaimAndSupportsRescue() {
+        val paths = setOf("new.kt", "other.kt", "rescued.kt")
+        paths.forEach { writeDisk(it, "") }
+        val entries = sm.getProcessedDiffs(
+            paths.minus("rescued.kt").map { FileDiff(it, "", 0, 0, "added") },
+            snapshotWith(serverEdited = paths - "other.kt"), extraAiCreatedFiles = paths
+        )
+        assertEquals(setOf("new.kt", "rescued.kt"), entries.map { it.file }.toSet())
+        assertTrue(entries.all { it.isNewFile })
+    }
+
+    @Test
+    fun deletedReportMustNotOfferToOverwriteARecreatedFile() {
+        writeDisk("a.kt", "recreated by user")
+        val snapshot = snapshotWith(capturedBefore = mapOf("a.kt" to "old"), serverEdited = setOf("a.kt"))
+        val entries = sm.getProcessedDiffs(listOf(FileDiff("a.kt", "", 0, 1, "deleted")), snapshot)
+        assertTrue(entries.none { it.canApply })
+    }
+
+    @Test
+    fun deletionInvalidatesTheBaselineBeforeRecreation() {
+        writeDisk("a.kt", "old")
+        sm.updateKnownState(listOf("a.kt"))
+        assertTrue(File(projectDir, "a.kt").delete())
+        sm.updateKnownState(listOf("a.kt"))
+        sm.onTurnStart("next")
+        writeDisk("a.kt", "new")
+        assertTrue(checkNotNull(sm.onTurnEnd("next")).knownFileStates.isEmpty())
+    }
+
+    @Test
+    fun unsafeAfterIsNeitherTextNorDeletion() {
+        writeDisk("large", "x".repeat(1024 * 1024 + 1))
+        File(projectDir, "invalid").writeBytes(byteArrayOf(-1))
+        File(projectDir, "directory").mkdir()
+        val paths = setOf("large", "invalid", "directory")
+        val snapshot = snapshotWith(capturedBefore = paths.associateWith { "old" }, serverEdited = paths)
+        assertTrue(sm.getProcessedDiffs(listOf(FileDiff("large", "", 1, 1, "modified")), snapshot).isEmpty())
+    }
+
+    @Test
+    fun fallbackCacheEvictsOldTextUnderWeightPressure() {
+        val text = "x".repeat(1024 * 1024)
+        val files = (0..16).map { "$it.txt" }
+        files.forEach { writeDisk(it, text) }
+        sm.updateKnownState(files)
+        assertTrue(files.first() !in sm.getKnownFilePaths())
+        assertTrue(files.last() in sm.getKnownFilePaths())
+    }
+
     @Test
     fun displayedBatchExcludesHistoryAndReplacementSnapshots() {
         fun record(path: String) = sm.getProcessedDiffs(
@@ -250,16 +296,17 @@ class SessionManagerV2DiffTest {
     }
 
     @Test
-    fun newFileStatusForcesEmptyBefore() {
+    fun addedStatusCannotOverrideAnOriginal() {
         writeDisk("new.kt", "fun new() {}")
         val d = FileDiff("new.kt", "@@ -0,0 +1 @@", 1, 0, status = "added")
 
         val entry = sm.getProcessedDiffs(
             listOf(d),
-            snapshotWith(capturedBefore = mapOf("new.kt" to "SHOULD_NOT_BE_USED"), serverEdited = setOf("new.kt"))
+            snapshotWith(capturedBefore = mapOf("new.kt" to "original"), serverEdited = setOf("new.kt"))
         ).first { it.file == "new.kt" }
 
-        assertEquals("", entry.beforeContent)
+        assertEquals("original", entry.resolvedBefore)
+        assertEquals("modified", entry.diff.status)
     }
 
     /**
@@ -326,7 +373,7 @@ class SessionManagerV2DiffTest {
     @Test
     fun gitOperationFilesAreNotShown() {
         writeDisk("pulled.kt", "pulled content")
-        sm.changeScope.classify(File(projectDir, ".git/FETCH_HEAD").path)
+        sm.changeScope.classify(File(projectDir, ".git/MERGE_HEAD").path)
         assertEquals(
             ChangeScope.Verdict.IGNORE_GIT_OPERATION,
             sm.changeScope.classify(File(projectDir, "pulled.kt").path)

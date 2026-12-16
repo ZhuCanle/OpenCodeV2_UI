@@ -85,7 +85,7 @@ internal class AcceptFromDiffEditorAction(
     override fun update(e: AnActionEvent) {
         val project = e.project
         val enabled = project != null && project.service<SessionManager>().getDiffForFile(filePath) === displayedEntry
-        e.presentation.isEnabled = enabled
+        e.presentation.isEnabled = enabled && displayedEntry.canApply
     }
 }
 
@@ -157,6 +157,6 @@ internal class RejectFromDiffEditorAction(
     override fun update(e: AnActionEvent) {
         val project = e.project
         val entry = if (project != null) project.service<SessionManager>().getDiffForFile(filePath) else null
-        e.presentation.isEnabled = entry === displayedEntry
+        e.presentation.isEnabled = entry === displayedEntry && displayedEntry.canApply
     }
 }
