@@ -1,8 +1,11 @@
 package com.zhucanle.opencodev2.ide.session
 
+import com.intellij.history.ByteContent
+import com.intellij.history.Label
 import com.intellij.openapi.application.ApplicationListener
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.runWriteAction
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.VfsUtil
@@ -10,12 +13,19 @@ import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.zhucanle.opencodev2.ide.OpenCodeService
+import com.zhucanle.opencodev2.ide.api.OpenCodeApiClient
 import com.zhucanle.opencodev2.ide.api.models.DiffEntry
 import com.zhucanle.opencodev2.ide.api.models.FileDiff
+import com.zhucanle.opencodev2.ide.api.models.SessionExecutionEndedEvent
+import com.zhucanle.opencodev2.ide.api.models.SessionExecutionStartedEvent
+import com.zhucanle.opencodev2.ide.api.models.SessionStepEndedEvent
+import com.zhucanle.opencodev2.ide.diff.DiffViewerService
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 class RejectDiffSafetyTest : BasePlatformTestCase() {
@@ -57,6 +67,164 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
             resolvedBefore = "original", resolvedAfter = "AI edit")
         assertFalse(reject(entry))
         assertEquals("later user edit", VfsUtil.loadText(file))
+    }
+
+    private fun saveUserEdit(file: VirtualFile) {
+        val documents = FileDocumentManager.getInstance()
+        val document = checkNotNull(documents.getDocument(file))
+        WriteCommandAction.runWriteCommandAction(project, "Edit file", null, Runnable {
+            document.setText("saved by user")
+        })
+        documents.saveDocument(document)
+        assertEquals("saved by user", File(file.path).readText())
+    }
+
+    fun testSavedEditAfterEndExcludesLateClaimDuringConcurrentExecution() {
+        val file = createFile("late.txt", "AI edit")
+        val other = createFile("other.txt", "independent edit")
+        manager.onTurnStart("a")
+        manager.onFileEdited("a", other.name)
+        val ended = checkNotNull(manager.onTurnEnd("a"))
+        manager.onTurnStart("b")
+        saveUserEdit(file)
+        val late = ended.copy(
+            serverEditedFiles = setOf(file.name, other.name),
+            capturedBeforeContent = mapOf(file.name to "original", other.name to "original")
+        )
+        manager.reserveStepFiles(late)
+        assertEquals(listOf(other.name), manager.getProcessedDiffs(emptyList(), late).map { it.file })
+        assertNull(manager.getDiffForFile(file.name))
+        assertTrue(file.name in checkNotNull(manager.onTurnEnd("b")).userEditedFiles)
+    }
+
+    fun testSavedEditAfterCandidateSelectionCannotBecomeRejectable() {
+        val file = createFile("fetch.txt", "AI edit")
+        manager.onTurnStart("s")
+        manager.onFileEdited("s", file.name)
+        val snapshot = checkNotNull(manager.onTurnEnd("s")).copy(
+            capturedBeforeContent = mapOf(file.name to "original")
+        )
+        assertEquals(setOf(file.name), manager.currentCandidates(snapshot))
+        saveUserEdit(file)
+        assertEmpty(manager.getProcessedDiffs(emptyList(), snapshot))
+        assertNull(manager.getDiffForFile(file.name))
+    }
+
+    fun testSavedEditBetweenDiskReadAndPublicationVetoesEntry() {
+        val file = createFile("publish.txt", "AI edit")
+        manager.onTurnStart("s")
+        manager.onFileEdited("s", file.name)
+        val snapshot = checkNotNull(manager.onTurnEnd("s")).copy(
+            baselineLabel = object : Label by Label.NULL_INSTANCE {
+                override fun getByteContent(path: String): ByteContent {
+                    saveUserEdit(file)
+                    return ByteContent(false, "original".toByteArray())
+                }
+            }
+        )
+        val entries = manager.getProcessedDiffs(listOf(FileDiff(file.name, "", 1, 1, "modified")), snapshot)
+        assertEquals("saved by user", File(file.path).readText())
+        assertEmpty(entries)
+        assertNull(manager.getDiffForFile(file.name))
+    }
+
+    fun testExternalDocumentReloadDuringReviewIsNotAUserEdit() {
+        val file = createFile("reload.txt", "before")
+        val document = checkNotNull(FileDocumentManager.getInstance().getDocument(file))
+        manager.onTurnStart("s")
+        manager.onFileEdited("s", file.name)
+        val snapshot = checkNotNull(manager.onTurnEnd("s")).copy(
+            capturedBeforeContent = mapOf(file.name to "before")
+        )
+        File(file.path).writeText("AI edit")
+        file.refresh(false, false)
+        assertEquals("AI edit", document.text)
+        assertEquals("AI edit", manager.getProcessedDiffs(emptyList(), snapshot).single().resolvedAfter)
+    }
+
+    fun testReviewCleanupOnlyReleasesItsOwnExecutionAndScope() {
+        fun turn(session: String): TurnSnapshot {
+            assertTrue(manager.onTurnStart(session))
+            return checkNotNull(manager.onTurnEnd(session))
+        }
+        val first = turn("s")
+        val concurrent = turn("other")
+        val next = turn("s")
+        manager.finishReview(first)
+        assertFalse(manager.isCurrentTurn(first))
+        assertTrue(manager.isCurrentTurn(next))
+        manager.finishReview(next)
+        assertFalse(manager.isCurrentTurn(next))
+        assertTrue(manager.isCurrentTurn(concurrent))
+        manager.clear()
+        val reset = turn("s")
+        manager.finishReview(first)
+        assertTrue(manager.isCurrentTurn(reset))
+        assertFalse(manager.isCurrentTurn(concurrent))
+        manager.abandonActiveTurns()
+        assertFalse(manager.isCurrentTurn(reset))
+    }
+
+    fun testReviewTracksEditsDuringHttpAndUntilEdtThenReleases() {
+        val duringFetch = createFile("during.txt", "AI edit")
+        val beforeDisplay = createFile("queued.txt", "AI edit")
+        val untouched = createFile("untouched.txt", "AI edit")
+        val names = listOf(duringFetch.name, beforeDisplay.name, untouched.name)
+        lateinit var snapshot: TurnSnapshot
+        Disposer.dispose(manager)
+        manager = object : SessionManager(project) {
+            override fun onTurnEnd(sessionId: String): TurnSnapshot {
+                snapshot = checkNotNull(super.onTurnEnd(sessionId)).copy(
+                    capturedBeforeContent = names.associateWith { "original" }
+                )
+                return snapshot
+            }
+        }.apply { activeBasePath = directory.path }
+        val fetching = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val client = object : OpenCodeApiClient("127.0.0.1", 1) {
+            override fun getSessionDiff(sessionId: String, directory: String, fromMessageId: String?): List<FileDiff> {
+                fetching.countDown()
+                check(resume.await(5, TimeUnit.SECONDS))
+                return names.map { FileDiff(it, "", 1, 1, "modified") }
+            }
+        }
+        val shown = mutableListOf<String>()
+        val viewer = object : DiffViewerService(project) {
+            override fun showMultiFileDiff(entries: List<DiffEntry>, initialIndex: Int?) {
+                shown.addAll(entries.map { it.file })
+            }
+        }
+        val service = OpenCodeService(project)
+        val callbacks = LinkedBlockingQueue<Runnable>()
+        service.setTestDeps(manager, viewer, client)
+        service.invokeLater = { callbacks.add(it) }
+        try {
+            service.handleEvent(SessionExecutionStartedEvent("s"))
+            service.handleEvent(SessionStepEndedEvent("s", "step", names))
+            service.handleEvent(SessionExecutionEndedEvent("s", "succeeded"))
+            callbacks.clear() // Ignore the outcome notification.
+            assertTrue(fetching.await(5, TimeUnit.SECONDS))
+            saveUserEdit(duringFetch)
+            resume.countDown()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (callbacks.isEmpty() && System.nanoTime() < deadline) {
+                PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+                Thread.sleep(10)
+            }
+            val display = checkNotNull(callbacks.poll())
+            assertNull(manager.getDiffForFile(duringFetch.name))
+            assertNotNull(manager.getDiffForFile(beforeDisplay.name))
+            saveUserEdit(beforeDisplay)
+            assertNull(manager.getDiffForFile(beforeDisplay.name))
+            display.run()
+            assertEquals(listOf(untouched.name), shown)
+            assertFalse(manager.isCurrentTurn(snapshot))
+            assertNotNull(manager.getDiffForFile(untouched.name))
+        } finally {
+            resume.countDown()
+            Disposer.dispose(service)
+        }
     }
 
     fun testRejectPreservesSameSizeRewriteBeforeRestore() = checkLateRewrite(created = false)

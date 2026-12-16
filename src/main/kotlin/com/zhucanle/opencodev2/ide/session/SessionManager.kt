@@ -11,7 +11,6 @@ import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.runReadAction
 import com.intellij.openapi.application.runWriteAction
-import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.event.DocumentEvent
@@ -26,6 +25,7 @@ import com.intellij.openapi.vfs.VirtualFileEvent
 import com.intellij.openapi.vfs.VirtualFileListener
 import com.intellij.openapi.vfs.VirtualFileMoveEvent
 import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.psi.ExternalChangeAction
 import com.intellij.util.concurrency.AppExecutorUtil
 import org.jetbrains.annotations.VisibleForTesting
 
@@ -73,7 +73,6 @@ open class SessionManager(private val project: Project) : Disposable {
         val vfsChangedFiles = ConcurrentHashMap.newKeySet<String>()
         val serverEditedFiles = ConcurrentHashMap.newKeySet<String>()
         val aiCreatedFiles = ConcurrentHashMap.newKeySet<String>()
-        val userEditedFiles = ConcurrentHashMap.newKeySet<String>()
         val existedBefore = ConcurrentHashMap.newKeySet<String>()
 
         /** Known file contents at the start of this turn (the 'Before' baseline). */
@@ -136,9 +135,17 @@ open class SessionManager(private val project: Project) : Disposable {
     private val scopeLock = Any()
     private val scopeVersion = AtomicInteger(0)
     private val turnVersion = AtomicInteger(0)
-    // A turn number orders executions across sessions, independently of HTTP completion order.
-    // Keep claims after a decision so a late response cannot resurrect an accepted file.
-    private val latestExecution = ConcurrentHashMap<String, Int>()
+
+    // Only lightweight edit tracking survives execution end, not the label or baseline cache.
+    // The worker and the document listener serialize publication and vetoes under scopeLock.
+    private class ReviewExecution(val number: Int) {
+        val userEdits = mutableSetOf<String>()
+        val published = mutableMapOf<String, DiffEntry>()
+    }
+
+    private val latestExecution = ConcurrentHashMap<String, ReviewExecution>()
+
+    // Order claims by start number and retain them after decisions to block older responses.
     private val fileClaims = LinkedHashMap<String, Int>()
     private var expiredThrough = 0
 
@@ -162,14 +169,17 @@ open class SessionManager(private val project: Project) : Disposable {
     }
 
     internal fun isCurrentCandidate(snapshot: TurnSnapshot, path: String): Boolean = synchronized(scopeLock) {
-        isCurrentTurn(snapshot) && (snapshot.sessionId == null ||
-            (snapshot.turnNumber > expiredThrough && fileClaims[path] == snapshot.turnNumber))
+        if (!isCurrentTurn(snapshot) || path in snapshot.userEditedFiles) return@synchronized false
+        val session = snapshot.sessionId ?: return@synchronized true
+        val execution = latestExecution[session] ?: return@synchronized false
+        snapshot.turnNumber > expiredThrough && fileClaims[path] == snapshot.turnNumber &&
+            path !in execution.userEdits
     }
 
     internal fun currentCandidates(snapshot: TurnSnapshot): Set<String> {
         if (!isCurrentTurn(snapshot)) return emptySet()
         return snapshot.serverEditedFiles.filterTo(linkedSetOf()) { path ->
-            path !in snapshot.userEditedFiles && isOwnedChange(path) && isCurrentCandidate(snapshot, path)
+            isCurrentCandidate(snapshot, path) && isOwnedChange(path)
         }
     }
 
@@ -197,7 +207,14 @@ open class SessionManager(private val project: Project) : Disposable {
 
     fun isCurrentTurn(snapshot: TurnSnapshot): Boolean = isCurrentScope(snapshot.scopeVersion) &&
         (snapshot.turnVersion == null || snapshot.turnVersion == turnVersion.get()) &&
-        (snapshot.sessionId == null || latestExecution[snapshot.sessionId] == snapshot.turnNumber)
+        (snapshot.sessionId == null || latestExecution[snapshot.sessionId]?.number == snapshot.turnNumber)
+
+    internal fun finishReview(snapshot: TurnSnapshot) {
+        val session = snapshot.sessionId ?: return
+        synchronized(scopeLock) {
+            if (isCurrentTurn(snapshot)) latestExecution.remove(session)
+        }
+    }
 
     /** Which VFS changes this window may claim; see [ChangeScope]. */
     @VisibleForTesting
@@ -269,16 +286,17 @@ open class SessionManager(private val project: Project) : Disposable {
     
     private val documentListener = object : DocumentListener {
         override fun documentChanged(event: DocumentEvent) {
-            if (turns.isEmpty()) return
-            val cmd = CommandProcessor.getInstance().currentCommandName
-            if (!cmd.isNullOrEmpty()) {
-                FileDocumentManager.getInstance().getFile(event.document)?.let { file ->
-                    if (!acceptsChange(file)) return@let
-                    val relativePath = PathUtil.relativizeToProject(currentBasePath(), file.path)
-                    // A document change cannot be attributed to one session, so every active turn
-                    // records it; each turn then filters its own diffs against that signal.
-                    turns.values.forEach { it.userEditedFiles.add(relativePath) }
-                    logger.info("[Turn ${turnNumbers()}] User edit detected: $relativePath")
+            if (latestExecution.isEmpty() ||
+                ApplicationManager.getApplication().hasWriteAction(ExternalChangeAction::class.java)) return
+            val file = FileDocumentManager.getInstance().getFile(event.document) ?: return
+            if (!acceptsChange(file)) return
+            val path = PathUtil.relativizeToProject(currentBasePath(), file.path)
+            synchronized(scopeLock) {
+                // Late steps may claim any path. Only a VFS reload, not an unnamed edit, is exempt.
+                latestExecution.values.forEach { execution ->
+                    execution.userEdits.add(path)
+                    val published = execution.published.remove(path)
+                    if (published != null && pendingDiffs[path] === published) pendingDiffs.remove(path)
                 }
             }
         }
@@ -372,7 +390,7 @@ open class SessionManager(private val project: Project) : Disposable {
             if (turns.containsKey(sessionId) || version != scopeVersion.get() || generation != turnVersion.get()) {
                 return false
             }
-            turnCounter.incrementAndGet().also { latestExecution[sessionId] = it }
+            turnCounter.incrementAndGet().also { latestExecution[sessionId] = ReviewExecution(it) }
         }
 
         // Gap state synchronization: files changed while no turn was active become the baseline of
@@ -391,7 +409,7 @@ open class SessionManager(private val project: Project) : Disposable {
         state.knownAtStart = lastKnownFileStates.snapshot()
         synchronized(scopeLock) {
             if (version != scopeVersion.get() || generation != turnVersion.get() ||
-                latestExecution[sessionId] != number) return false
+                latestExecution[sessionId]?.number != number) return false
             turns[sessionId] = state
         }
 
@@ -420,7 +438,9 @@ open class SessionManager(private val project: Project) : Disposable {
             vfsChangedFiles = state.vfsChangedFiles.toSet(),
             serverEditedFiles = state.serverEditedFiles.toSet(),
             aiCreatedFiles = state.aiCreatedFiles.toSet(),
-            userEditedFiles = state.userEditedFiles.toSet(),
+            userEditedFiles = synchronized(scopeLock) {
+                latestExecution[sessionId]?.takeIf { it.number == state.number }?.userEdits?.toSet().orEmpty()
+            },
             baselineLabel = state.label,
             knownFileStates = state.knownAtStart,
             scopeVersion = state.scopeVersion,
@@ -608,8 +628,7 @@ open class SessionManager(private val project: Project) : Disposable {
         val reported = serverDiffs.associateBy { it.file }
         // Start from this turn's claims. Neither a late refresh nor an old wire diff is a claim.
         val filteredEntries = snapshot.serverEditedFiles.mapNotNull { path ->
-            if (!isCurrentCandidate(snapshot, path) || !isOwnedChange(path) ||
-                path in gitTouched || path in snapshot.userEditedFiles) return@mapNotNull null
+            if (!isCurrentCandidate(snapshot, path) || !isOwnedChange(path) || path in gitTouched) return@mapNotNull null
             val wire = reported[path]
             val created = path in snapshot.aiCreatedFiles || path in extraAiCreatedFiles
             if (wire == null) {
@@ -662,6 +681,7 @@ open class SessionManager(private val project: Project) : Disposable {
                     logger.info("[DiffFilter] ${entry.file} -> SKIP: Identical pending review snapshot.")
                 } else {
                     pendingDiffs[entry.file] = entry
+                    snapshot.sessionId?.let { latestExecution[it]?.published?.put(entry.file, entry) }
                 }
                 !duplicate
             }

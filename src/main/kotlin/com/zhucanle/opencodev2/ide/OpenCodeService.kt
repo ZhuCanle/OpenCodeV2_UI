@@ -492,41 +492,49 @@ class OpenCodeService(private val project: Project) : Disposable {
      * in the automatic popup.
      */
     private fun fetchAndShowDiffs(sessionId: String, snapshot: TurnSnapshot) {
-        val client = apiClient ?: return
-        val path = currentBasePath() ?: return
-        sessionManager.reserveStepFiles(snapshot)
+        val manager = sessionManager
+        val client = apiClient ?: return manager.finishReview(snapshot)
+        val path = currentBasePath() ?: return manager.finishReview(snapshot)
+        manager.reserveStepFiles(snapshot)
 
         AppExecutorUtil.getAppExecutorService().submit {
+            var awaitingDisplay = false
             try {
-                if (!sessionManager.isCurrentTurn(snapshot)) return@submit
+                if (!manager.isCurrentTurn(snapshot)) return@submit
                 val diffs = client.getSessionDiff(sessionId, path, snapshot.userMessageId)
-                if (!sessionManager.isCurrentTurn(snapshot)) return@submit
-                val candidates = sessionManager.currentCandidates(snapshot)
+                if (!manager.isCurrentTurn(snapshot)) return@submit
+                val candidates = manager.currentCandidates(snapshot)
                 if (candidates.isEmpty()) return@submit
                 forceVfsRefresh(candidates, path)
 
                 // Capture any late VFS events triggered by the refresh.
-                val lateVfsEvents = sessionManager.getLiveVfsChangedFiles()
-                val lateAiCreatedFiles = sessionManager.getLiveAiCreatedFiles()
+                val lateVfsEvents = manager.getLiveVfsChangedFiles()
+                val lateAiCreatedFiles = manager.getLiveAiCreatedFiles()
 
                 // 2. Resolve this turn's entries (SessionManager owns the rescue/filter logic).
-                val entries = sessionManager.getProcessedDiffs(diffs, snapshot, lateVfsEvents, lateAiCreatedFiles)
+                val entries = manager.getProcessedDiffs(diffs, snapshot, lateVfsEvents, lateAiCreatedFiles)
                 if (entries.isEmpty()) {
                     logger.info("[OpenCode] Turn #${snapshot.turnNumber} No diffs to show after processing.")
                     return@submit
                 }
 
-                sessionManager.updateKnownState(entries.map { it.file }, snapshot = snapshot)
+                manager.updateKnownState(entries.map { it.file }, snapshot = snapshot)
                 invokeLater {
-                    if (project.isDisposed || !sessionManager.isCurrentTurn(snapshot)) return@invokeLater
-                    val current = entries.filter {
-                        sessionManager.isCurrentCandidate(snapshot, it.file) &&
-                            sessionManager.getDiffForFile(it.file) === it
+                    try {
+                        if (project.isDisposed || !manager.isCurrentTurn(snapshot)) return@invokeLater
+                        val current = entries.filter {
+                            manager.isCurrentCandidate(snapshot, it.file) && manager.isPending(it)
+                        }
+                        if (current.isNotEmpty()) diffViewerService.showMultiFileDiff(current)
+                    } finally {
+                        manager.finishReview(snapshot)
                     }
-                    if (current.isNotEmpty()) diffViewerService.showMultiFileDiff(current)
                 }
+                awaitingDisplay = true
             } catch (e: Exception) {
                 logger.error("[OpenCode] Turn #${snapshot.turnNumber} Diff fetch error", e)
+            } finally {
+                if (!awaitingDisplay) manager.finishReview(snapshot)
             }
         }
     }
