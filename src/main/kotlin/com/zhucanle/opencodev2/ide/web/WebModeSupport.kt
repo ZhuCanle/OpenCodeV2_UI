@@ -4,7 +4,6 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.ex.FileEditorManagerEx
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.ui.Messages
 import com.intellij.ui.jcef.JBCefApp
 
 object WebModeSupport {
@@ -68,62 +67,55 @@ object WebModeSupport {
         return requestOrigin.equals(target, ignoreCase = true)
     }
 
+    internal const val CLIPBOARD_FALLBACK = """
+        (() => {
+            const unavailable = () => Promise.reject(new Error("Clipboard unavailable in the embedded browser"));
+            const clipboard = navigator.clipboard ??= {};
+            clipboard.writeText ??= unavailable;
+            clipboard.readText ??= unavailable;
+        })();
+    """
+
     fun openWebTab(
         project: Project,
-        host: String,
-        port: Int,
-        password: String? = null,
-        isCurrent: () -> Boolean = { true },
-        onClose: () -> Unit
-    ): OpenCodeWebVirtualFile? {
-        if (!isJcefSupported()) {
-            Messages.showErrorDialog(project, "JCEF (Embedded Browser) is not supported in this IDE environment.", "Web Interface Error")
-            return null
-        }
-
-        // The web app is served from the server root. The URL carries no credentials:
-        // credentials are injected via JS Pre-Auth in OpenCodeWebFileEditor.
-        val url = buildUrl(host, port)
-        
-        val tabName = "OpenCode Web($port)"
-        // Pass password to VirtualFile so Editor can use it
-        val virtualFile = OpenCodeWebVirtualFile(tabName, url)
-        virtualFile.putUserData(OpenCodeWebVirtualFile.PASSWORD_KEY, password)
-
-        OpenCodeWebFileEditorProvider.registerCallback(virtualFile, onClose)
-
+        file: OpenCodeWebVirtualFile,
+        isCurrent: () -> Boolean,
+        complete: (Boolean) -> Unit
+    ) {
         ApplicationManager.getApplication().invokeLater {
             if (project.isDisposed || !isCurrent()) {
-                // The tab will never open: drop the callback so it (and the password) does not stay
-                // in the provider's static map.
-                OpenCodeWebFileEditorProvider.unregisterCallback(virtualFile)
+                file.unregister()
                 return@invokeLater
             }
-            logger.info("Opening web tab: $url")
-            val editors = FileEditorManager.getInstance(project).openFile(virtualFile, true)
-            logger.info("FileEditorManager returned ${editors.size} editors")
-            if (editors.isEmpty()) {
-                OpenCodeWebFileEditorProvider.unregisterCallback(virtualFile)
-                Messages.showErrorDialog(project, "Failed to open Web Interface tab. No editor provider found.", "Error")
+            val opened = try {
+                isJcefSupported() && FileEditorManager.getInstance(project).openFile(file, true)
+                    .any { it is OpenCodeWebFileEditor && it.initialized && it.isValid }
+            } catch (error: Throwable) {
+                if (error !is Exception && error !is LinkageError) throw error
+                logger.warn("Web editor unavailable: ${error.javaClass.simpleName}")
+                false
             }
-            pinTab(project, virtualFile)
+            if (project.isDisposed || !isCurrent()) {
+                close(project, file)
+                return@invokeLater
+            }
+            if (opened) pinTab(project, file) else close(project, file)
+            complete(opened)
         }
-        
-        return virtualFile
     }
 
     private val logger = com.intellij.openapi.diagnostic.Logger.getInstance(WebModeSupport::class.java)
     
-    fun unregisterCallback(file: OpenCodeWebVirtualFile) {
-        try {
-            OpenCodeWebFileEditorProvider.unregisterCallback(file)
-        } catch (e: Exception) {
-            logger.warn("Failed to unregister the web tab close callback for ${file.name}", e)
+    internal fun close(project: Project, file: OpenCodeWebVirtualFile) {
+        file.unregister()
+        if (!project.isDisposed) {
+            runCatching { FileEditorManager.getInstance(project).closeFile(file) }
+                .onFailure { logger.warn("Could not close the web editor: ${it.javaClass.simpleName}") }
         }
     }
 
     private fun pinTab(project: Project, file: com.intellij.openapi.vfs.VirtualFile) {
-         try {
+        try {
             val managerEx = FileEditorManagerEx.getInstanceEx(project)
             managerEx.currentWindow?.let { window ->
                 if (!window.isFilePinned(file)) {

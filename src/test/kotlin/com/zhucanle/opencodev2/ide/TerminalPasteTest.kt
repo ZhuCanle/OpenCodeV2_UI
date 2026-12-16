@@ -2,6 +2,7 @@ package com.zhucanle.opencodev2.ide
 
 import com.zhucanle.opencodev2.ide.connection.ConnectionAdapters
 import com.zhucanle.opencodev2.ide.terminal.TtyTerminalTextWriter
+import com.zhucanle.opencodev2.ide.terminal.ReworkedTerminal
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.jediterm.terminal.TtyConnector
 import java.io.ByteArrayOutputStream
@@ -13,6 +14,10 @@ import java.io.ByteArrayOutputStream
  * by writing them to the terminal TTY and report whether the write landed.
  */
 class TerminalPasteTest : BasePlatformTestCase() {
+    fun testUnavailableReworkedApiFallsBackBeforeCreatingAnyTab() {
+        val missing = object : ClassLoader(null) {}
+        assertNull(ReworkedTerminal.tryCreate(project, "/work", "test", missing))
+    }
 
     /** Fake TTY that records every byte the plugin writes to the terminal. */
     private class FakeTtyConnector : TtyConnector {

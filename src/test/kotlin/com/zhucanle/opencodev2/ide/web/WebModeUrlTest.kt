@@ -16,6 +16,40 @@ import org.junit.Test
  * normalized to `127.0.0.1`.
  */
 class WebModeUrlTest {
+    @Test
+    fun moveAndStaleCloseCannotEndTheReplacementEditor() {
+        var closed = 0
+        val tab = WebTabLifecycle({ error("Unexpected failure") }) { closed++ }
+        val stale = tab.checkAfterClose()
+        tab.editorCreated()
+        val split = tab.checkAfterClose()
+        stale(false)
+        split(true)
+        split(false)
+        assertEquals(0, closed)
+        val close = tab.checkAfterClose()
+        close(false)
+        close(false)
+        assertEquals(1, closed)
+    }
+
+    @Test
+    fun unregisterInvalidatesAnAlreadyQueuedCheck() {
+        var closed = false
+        val tab = WebTabLifecycle({ error("Unexpected failure") }) { closed = true }
+        val check = tab.checkAfterClose()
+        tab.unregister()
+        check(false)
+        tab.initializationFailed()
+        assertFalse(closed)
+    }
+
+    @Test
+    fun unavailableClipboardRejectsRatherThanReportingSuccess() {
+        val script = WebModeSupport.CLIPBOARD_FALLBACK
+        assertTrue(script.contains("Promise.reject"))
+        assertFalse(script.contains("Promise.resolve"))
+    }
 
     @Test
     fun targetsSpaRootForBindAllHost() {

@@ -8,16 +8,19 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.jcef.JBCefBrowser
-import org.cef.CefSettings
+
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
 import org.cef.handler.*
 import org.cef.misc.BoolRef
 import org.cef.network.CefRequest
+
 import java.awt.BorderLayout
 import java.beans.PropertyChangeListener
-import java.util.*
-import javax.swing.*
+import java.util.Base64
+import javax.swing.JComponent
+import javax.swing.JPanel
+import javax.swing.SwingUtilities
 
 class OpenCodeWebFileEditor(
     private val project: Project,
@@ -26,6 +29,7 @@ class OpenCodeWebFileEditor(
 
     private val logger = Logger.getInstance(OpenCodeWebFileEditor::class.java)
     private val browser: JBCefBrowser?
+    internal val initialized get() = browser != null
     private val mainPanel = JPanel(BorderLayout())
     private val isDisposed = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -35,23 +39,9 @@ class OpenCodeWebFileEditor(
         var b: JBCefBrowser? = null
         try {
             logger.info("Initializing JBCefBrowser for ${file.targetUrl}")
-            b = JBCefBrowser(file.targetUrl)
+            b = JBCefBrowser()
             
-            // 1. Capture JS Console Logs
-            b.jbCefClient.addDisplayHandler(object : CefDisplayHandlerAdapter() {
-                override fun onConsoleMessage(
-                    browser: CefBrowser?,
-                    level: CefSettings.LogSeverity?,
-                    message: String?,
-                    source: String?,
-                    line: Int
-                ): Boolean {
-                    logger.info("[JS-Console] [$level] $message ($source:$line)")
-                    return false
-                }
-            }, b.cefBrowser)
-
-            // 2. Inject Authentication via Header Injection
+            // Install authentication before the first navigation.
             val password = file.getUserData(OpenCodeWebVirtualFile.PASSWORD_KEY)
             if (!password.isNullOrBlank()) {
                 val authString = "opencode:$password"
@@ -80,7 +70,6 @@ class OpenCodeWebFileEditor(
                                 request.getHeaderMap(headers)
                                 headers["Authorization"] = authHeader
                                 request.setHeaderMap(headers)
-                                logger.debug("Injected Auth header for request: ${request.url}")
                             }
                             return false
                         }
@@ -98,32 +87,11 @@ class OpenCodeWebFileEditor(
                 }, b.cefBrowser)
             }
             
-            // 3. Add Load Handler to catch errors and inject polyfills
+            // Keep native clipboard methods when available.
             b.jbCefClient.addLoadHandler(object : CefLoadHandlerAdapter() {
                 override fun onLoadEnd(browser: CefBrowser?, frame: CefFrame?, httpStatusCode: Int) {
                     if (frame?.isMain == true) {
-                        // Inject clipboard polyfill to prevent JS errors in JCEF
-                        val polyfillScript = """
-                            (function() {
-                                if (!navigator.clipboard) {
-                                    navigator.clipboard = {};
-                                }
-                                if (!navigator.clipboard.writeText) {
-                                    navigator.clipboard.writeText = function(text) {
-                                        console.log('[Polyfill] Clipboard writeText called (not supported in embedded browser)');
-                                        return Promise.resolve();
-                                    };
-                                }
-                                if (!navigator.clipboard.readText) {
-                                    navigator.clipboard.readText = function() {
-                                        console.log('[Polyfill] Clipboard readText called (not supported in embedded browser)');
-                                        return Promise.resolve('');
-                                    };
-                                }
-                            })();
-                        """.trimIndent()
-                        browser?.executeJavaScript(polyfillScript, "polyfill://clipboard", 0)
-                        logger.info("Injected clipboard polyfill")
+                        browser?.executeJavaScript(WebModeSupport.CLIPBOARD_FALLBACK, "polyfill://clipboard", 0)
                     }
                 }
                 
@@ -134,10 +102,11 @@ class OpenCodeWebFileEditor(
                     errorText: String?,
                     failedUrl: String?
                 ) {
-                    if (frame?.isMain == true) {
-                        logger.warn("Web Page Load Error: $errorCode - $errorText ($failedUrl)")
+                    if (frame?.isMain == true && errorCode != CefLoadHandler.ErrorCode.ERR_ABORTED) {
+                        logger.warn("Web page load error: $errorCode")
                         SwingUtilities.invokeLater {
-                             com.intellij.openapi.ui.Messages.showErrorDialog(
+                            if (!isValid || file.lifecycle == null) return@invokeLater
+                            com.intellij.openapi.ui.Messages.showErrorDialog(
                                 project,
                                 "Failed to load OpenCode Web Interface.\n\nURL: $failedUrl\nError: $errorText ($errorCode)",
                                 "Connection Error"
@@ -148,13 +117,14 @@ class OpenCodeWebFileEditor(
             }, b.cefBrowser)
 
             mainPanel.add(b.component, BorderLayout.CENTER)
+            b.loadURL(file.targetUrl)
             Disposer.register(this, b)
             
         } catch (e: Throwable) {
-            logger.error("Failed to initialize JBCefBrowser", e)
-            val errorLabel = JLabel("<html><center><h3>Web View Initialization Error</h3><p>${e.message}</p></center></html>")
-            errorLabel.horizontalAlignment = SwingConstants.CENTER
-            mainPanel.add(errorLabel, BorderLayout.CENTER)
+            b?.let { Disposer.dispose(it) }
+            if (e !is Exception && e !is LinkageError) throw e
+            b = null
+            logger.warn("Failed to initialize JBCefBrowser: ${e.javaClass.simpleName}")
         }
         browser = b
     }

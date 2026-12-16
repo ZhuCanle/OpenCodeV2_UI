@@ -10,7 +10,6 @@ import com.intellij.openapi.components.service
 import com.zhucanle.opencodev2.ide.OpenCodeService
 import com.zhucanle.opencodev2.ide.util.ProjectScopedMap
 import com.intellij.openapi.vfs.VirtualFile
-import org.jetbrains.plugins.terminal.ShellTerminalWidget
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.util.concurrency.AppExecutorUtil
@@ -38,12 +37,12 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
 
         // Widgets are owned by the project that created them: several projects share this process,
         // and closing one window must never dispose another window's terminal.
-        private val terminalWidgets = ProjectScopedMap<Project, OpenCodeTerminalVirtualFile, ShellTerminalWidget>()
+        private val terminalWidgets = ProjectScopedMap<Project, OpenCodeTerminalVirtualFile, TerminalBackend>()
         
         // Track pending disposal tasks
         private val disposalTasks = ConcurrentHashMap<OpenCodeTerminalVirtualFile, ScheduledFuture<*>>()
         
-        fun registerWidget(file: OpenCodeTerminalVirtualFile, widget: ShellTerminalWidget, project: Project) {
+        internal fun registerWidget(file: OpenCodeTerminalVirtualFile, widget: TerminalBackend, project: Project) {
             logger.debug("Registering terminal widget for file: ${file.name}")
             cancelDisposal(file) // Cancel any pending disposal if re-registering
             terminalWidgets.put(project, file, widget)
@@ -66,12 +65,13 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
 
             logger.debug("Scheduling disposal check for ${file.name} in ${DISPOSAL_DELAY_MS}ms")
             
-            val task = AppExecutorUtil.getAppScheduledExecutorService().schedule({
+            lateinit var task: ScheduledFuture<*>
+            task = AppExecutorUtil.getAppScheduledExecutorService().schedule({
                 // Must run on EDT to check FileEditorManager status safely
                 ApplicationManager.getApplication().invokeLater {
                     // Drop the completed task: the map must not retain a done future (and the
                     // project/file it captured) until the next disposal.
-                    disposalTasks.remove(file)
+                    if (!disposalTasks.remove(file, task)) return@invokeLater
                     if (project.isDisposed) return@invokeLater
                     
                     // CRITICAL CHECK: Is the file currently open?
@@ -110,14 +110,12 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
         fun disposeWidget(file: OpenCodeTerminalVirtualFile, project: Project?, notifyService: Boolean = true) {
             // Remove from the registry first: the service notification below re-enters this method
             // (disconnectAndReset), and the second call must find nothing to dispose.
-            disposalTasks.remove(file)
+            cancelDisposal(file)
             
             val widget = if (project != null) terminalWidgets.remove(project, file) else terminalWidgets.removeAny(file)
             if (widget == null) return
 
-            // Notify the service BEFORE disposing the widget: it resolves the TUI process through
-            // the editor's widget, which dispose() clears, and a missing process means the opencode
-            // child process is left running.
+            // Stop queued writes before disposing the backend.
             if (notifyService && project != null && !project.isDisposed) {
                 runCatching { project.service<OpenCodeService>().onTerminalDisposed(file) }
                     .onFailure { logger.warn("Could not reset the OpenCode connection after terminal disposal", it) }

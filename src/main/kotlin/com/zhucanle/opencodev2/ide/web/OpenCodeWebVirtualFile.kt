@@ -4,6 +4,7 @@ import com.intellij.openapi.fileTypes.ex.FakeFileType
 import com.intellij.openapi.util.Key
 import com.zhucanle.opencodev2.ide.util.OpenCodeVirtualFile
 
+import java.util.concurrent.Future
 import javax.swing.Icon
 
 /**
@@ -16,9 +17,67 @@ class OpenCodeWebVirtualFile(
     tabName: String,
     val targetUrl: String
 ) : OpenCodeVirtualFile(tabName, "opencode-web", OpenCodeWebFileType) {
+    internal var lifecycle: WebTabLifecycle? = null
+        private set
+
+    internal fun register(password: String?, onFailure: () -> Unit, onClose: () -> Unit) {
+        unregister()
+        putUserData(PASSWORD_KEY, password)
+        lifecycle = WebTabLifecycle(onFailure) {
+            unregister()
+            onClose()
+        }
+    }
+
+    internal fun unregister() {
+        lifecycle?.unregister()
+        lifecycle = null
+        putUserData(PASSWORD_KEY, null)
+    }
 
     companion object {
         val PASSWORD_KEY: Key<String> = Key.create("OPENCODE_PASSWORD")
+    }
+}
+
+/** File-owned, EDT confined. Cancelling the timer cannot retract an already queued EDT action. */
+internal class WebTabLifecycle(onFailure: () -> Unit, onClose: () -> Unit) {
+    private var failure: (() -> Unit)? = onFailure
+    private var callback: (() -> Unit)? = onClose
+    private var generation = 0L
+    var pending: Future<*>? = null
+
+    fun editorCreated() {
+        generation++
+        pending?.cancel(false)
+        pending = null
+    }
+
+    fun unregister() {
+        editorCreated()
+        callback = null
+        failure = null
+    }
+
+    fun initializationFailed() {
+        val action = failure
+        unregister()
+        action?.invoke()
+    }
+
+    fun checkAfterClose(): (Boolean) -> Unit {
+        editorCreated()
+        val expected = generation
+        return { open ->
+            if (expected == generation) {
+                editorCreated()
+                if (!open) {
+                    val close = callback
+                    unregister()
+                    close?.invoke()
+                }
+            }
+        }
     }
 }
 

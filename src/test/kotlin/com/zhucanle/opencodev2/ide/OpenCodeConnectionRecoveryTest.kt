@@ -245,10 +245,12 @@ class OpenCodeConnectionRecoveryTest : BasePlatformTestCase() {
             binary = { "local-cli" },
             discover = { ServiceEndpoint("localhost", 12, "local") },
             writer = { TerminalTextWriter { writes.add(it) } },
-            openWeb = { _, target, _, onClose ->
-                web.add(target)
-                close = onClose
-                OpenCodeWebVirtualFile("Web", "http://127.0.0.1")
+            openWeb = { _, file, _, complete ->
+                val uri = java.net.URI(file.targetUrl)
+                web.add(ServiceEndpoint(uri.host, uri.port, file.getUserData(OpenCodeWebVirtualFile.PASSWORD_KEY)))
+                val check = checkNotNull(file.lifecycle).checkAfterClose()
+                close = { check(false) }
+                complete(true)
             }
         )
         val instance = OpenCodeService(project, adapters, manager)

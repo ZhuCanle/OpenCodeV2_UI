@@ -8,7 +8,6 @@ import com.intellij.openapi.fileEditor.FileEditorState
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
-import org.jetbrains.plugins.terminal.ShellTerminalWidget
 import java.beans.PropertyChangeListener
 import java.beans.PropertyChangeSupport
 import java.util.concurrent.atomic.AtomicBoolean
@@ -19,10 +18,10 @@ import javax.swing.JComponent
 /**
  * FileEditor implementation that wraps a terminal widget for display in the editor area.
  */
-class OpenCodeTerminalFileEditor(
+class OpenCodeTerminalFileEditor internal constructor(
     private val project: Project,
     private val virtualFile: OpenCodeTerminalVirtualFile,
-    val terminalWidget: ShellTerminalWidget?
+    private val terminalWidget: TerminalBackend?
 ) : UserDataHolderBase(), FileEditor {
 
     private val logger = Logger.getInstance(OpenCodeTerminalFileEditor::class.java)
@@ -82,13 +81,4 @@ class OpenCodeTerminalFileEditor(
 
     override fun getFile(): VirtualFile = virtualFile
 
-    /**
-     * Injects [text] into the terminal as typed input (opencode v2 `@`-reference injection).
-     *
-     * The TTY connector is resolved per call because the terminal connects after this editor is
-     * created, and it can be replaced when the widget is reconnected.
-     *
-     * @return true when the bytes reached the TTY; false when this editor has no live terminal.
-     */
-    fun sendText(text: String): Boolean = TtyTerminalTextWriter(terminalWidget?.ttyConnector).write(text)
 }

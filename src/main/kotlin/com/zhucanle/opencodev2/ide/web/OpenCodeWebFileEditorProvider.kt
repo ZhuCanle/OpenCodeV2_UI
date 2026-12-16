@@ -1,5 +1,6 @@
 package com.zhucanle.opencodev2.ide.web
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileEditor.FileEditor
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorPolicy
@@ -7,77 +8,44 @@ import com.intellij.openapi.fileEditor.FileEditorProvider
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.ui.jcef.JBCefApp
-import com.intellij.openapi.application.ApplicationManager
 import com.intellij.util.concurrency.AppExecutorUtil
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ScheduledFuture
+
 import java.util.concurrent.TimeUnit
-import com.intellij.openapi.diagnostic.Logger
 
 class OpenCodeWebFileEditorProvider : FileEditorProvider, DumbAware {
-
-    private val logger = Logger.getInstance(OpenCodeWebFileEditorProvider::class.java)
-
     companion object {
-        private val onCloseCallbacks = ConcurrentHashMap<VirtualFile, () -> Unit>()
-        private val disposalTasks = ConcurrentHashMap<VirtualFile, ScheduledFuture<*>>()
-
-        fun registerCallback(file: VirtualFile, callback: () -> Unit) {
-            cancelDisposal(file)
-            onCloseCallbacks[file] = callback
-        }
-
-        fun unregisterCallback(file: VirtualFile) {
-            onCloseCallbacks.remove(file)
-            cancelDisposal(file)
-        }
-
-        fun scheduleDisposalCheck(file: VirtualFile, project: Project) {
-            cancelDisposal(file)
-            
-            if (!onCloseCallbacks.containsKey(file)) return
-
-            val task = AppExecutorUtil.getAppScheduledExecutorService().schedule({
+        fun scheduleDisposalCheck(file: OpenCodeWebVirtualFile, project: Project) {
+            val lifecycle = file.lifecycle ?: return
+            val check = lifecycle.checkAfterClose()
+            lifecycle.pending = AppExecutorUtil.getAppScheduledExecutorService().schedule({
                 ApplicationManager.getApplication().invokeLater {
-                    if (project.isDisposed) {
-                        // The project is gone: drop the entry so this static map does not retain the
-                        // project (and the password inside the virtual file) until IDE shutdown.
-                        onCloseCallbacks.remove(file)
-                        disposalTasks.remove(file)
-                        return@invokeLater
-                    }
-                    
-                    val isStillOpen = FileEditorManager.getInstance(project).isFileOpen(file)
-                    
-                    if (!isStillOpen) {
-                        onCloseCallbacks.remove(file)?.invoke()
-                    }
+                    check(!project.isDisposed && FileEditorManager.getInstance(project).isFileOpen(file))
                 }
-            }, 5000, TimeUnit.MILLISECONDS)
-            
-            disposalTasks[file] = task
-        }
-
-        private fun cancelDisposal(file: VirtualFile) {
-            disposalTasks.remove(file)?.cancel(false)
+            }, 5, TimeUnit.SECONDS)
         }
     }
 
-    override fun accept(project: Project, file: VirtualFile): Boolean {
-        val accepted = file is OpenCodeWebVirtualFile && JBCefApp.isSupported()
-        if (file is OpenCodeWebVirtualFile) {
-            logger.info("accept($file) = $accepted (JBCefSupported=${JBCefApp.isSupported()})")
-        }
-        return accepted
-    }
+    override fun accept(project: Project, file: VirtualFile): Boolean =
+        file is OpenCodeWebVirtualFile && file.lifecycle != null && WebModeSupport.isJcefSupported()
 
     override fun createEditor(project: Project, file: VirtualFile): FileEditor {
-        logger.info("createEditor($file)")
         require(file is OpenCodeWebVirtualFile)
-        // Cancel disposal if we are re-creating editor (tab move scenario)
-        Companion.cancelDisposal(file)
-        return OpenCodeWebFileEditor(project, file)
+        val editor = OpenCodeWebFileEditor(project, file)
+        if (editor.initialized) {
+            file.lifecycle?.editorCreated()
+        } else {
+            // A move can create a new editor after the original open callback has completed.
+            // Wait until the editor manager has finished updating its split panes.
+            ApplicationManager.getApplication().invokeLater {
+                if (!project.isDisposed && file.lifecycle != null &&
+                    FileEditorManager.getInstance(project).getAllEditors(file)
+                        .none { it is OpenCodeWebFileEditor && it.initialized && it.isValid }
+                ) {
+                    file.lifecycle?.initializationFailed()
+                }
+            }
+        }
+        return editor
     }
 
     override fun getEditorTypeId(): String = "opencode-web-editor"

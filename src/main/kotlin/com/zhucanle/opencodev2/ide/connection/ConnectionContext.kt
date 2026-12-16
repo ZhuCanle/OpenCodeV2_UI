@@ -33,10 +33,8 @@ internal class ConnectionAdapters(
     },
     val binary: (() -> String?)? = null,
     val discover: (String) -> ServiceEndpoint? = OpenCodeServiceDiscovery::discover,
-    val openWeb: (Project, ServiceEndpoint, () -> Boolean, () -> Unit) -> OpenCodeWebVirtualFile? =
-        { project, endpoint, valid, close ->
-            WebModeSupport.openWebTab(project, endpoint.host, endpoint.port, endpoint.password, valid, close)
-        },
+    val openWeb: (Project, OpenCodeWebVirtualFile, () -> Boolean, (Boolean) -> Unit) -> Unit =
+        WebModeSupport::openWebTab,
     val client: (ServiceEndpoint) -> OpenCodeApiClient = {
         OpenCodeApiClient(it.host, it.port, ServerAuth.DEFAULT_USERNAME, it.password)
     },

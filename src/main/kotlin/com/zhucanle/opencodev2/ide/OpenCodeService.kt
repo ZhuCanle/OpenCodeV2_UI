@@ -11,9 +11,8 @@ import com.zhucanle.opencodev2.ide.session.TurnSnapshot
 import com.zhucanle.opencodev2.ide.session.TurnTracker
 import com.zhucanle.opencodev2.ide.terminal.OpenCodeTerminalFileEditor
 import com.zhucanle.opencodev2.ide.terminal.OpenCodeTerminalFileEditorProvider
-import com.zhucanle.opencodev2.ide.terminal.OpenCodeTerminalLinkFilter
+import com.zhucanle.opencodev2.ide.terminal.TerminalBackend
 import com.zhucanle.opencodev2.ide.terminal.OpenCodeTerminalVirtualFile
-import com.zhucanle.opencodev2.ide.terminal.TerminalTextWriter
 import com.zhucanle.opencodev2.ide.ui.OpenCodeConnectDialog
 import com.zhucanle.opencodev2.ide.util.OpenCodeCliResolver
 import com.zhucanle.opencodev2.ide.util.OpenCodeCommand
@@ -23,7 +22,7 @@ import com.zhucanle.opencodev2.ide.util.ReconnectPolicy
 import com.zhucanle.opencodev2.ide.util.ServiceEndpoint
 import com.zhucanle.opencodev2.ide.util.WorkspacePaths
 import com.zhucanle.opencodev2.ide.web.OpenCodeWebVirtualFile
-import com.zhucanle.opencodev2.ide.web.OpenCodeWebFileEditorProvider
+import com.zhucanle.opencodev2.ide.web.WebModeSupport
 
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.process.CapturingProcessHandler
@@ -41,14 +40,10 @@ import com.intellij.openapi.fileEditor.ex.FileEditorManagerEx
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vfs.VirtualFile
-import com.intellij.util.concurrency.AppExecutorUtil
 
-import org.jetbrains.plugins.terminal.ShellTerminalWidget
 import org.jetbrains.plugins.terminal.TerminalProjectOptionsProvider
-import org.jetbrains.plugins.terminal.TerminalToolWindowManager
 
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 @Service(Service.Level.PROJECT)
 class OpenCodeService internal constructor(
@@ -106,19 +101,6 @@ class OpenCodeService internal constructor(
             else -> if (interactive) LaunchAction.ASK_RESTART else LaunchAction.SHOW_CONNECT_DIALOG
         }
 
-        /**
-         * True when a connection also has to open the terminal TUI.
-         *
-         * Web mode used to create the terminal TUI before the web tab, so every web connection left
-         * a second, unused terminal tab behind (and the launch shortcut focused that terminal instead
-         * of the web tab). The terminal is only a fallback for when the web tab cannot be opened at
-         * all - JCEF unavailable, or the tab failed to open.
-         *
-         * @param web the connection asked for the web UI
-         * @param webTabOpened whether the web tab was really created
-         */
-        internal fun opensTerminalTui(web: Boolean, webTabOpened: Boolean): Boolean = !web || !webTabOpened
-
         private const val OPEN_CODE_TAB_PREFIX = "OpenCode"
         private const val BARRIER_TIMEOUT_MS = 2000L
         /** Major opencode version this plugin targets (v2). */
@@ -174,8 +156,10 @@ class OpenCodeService internal constructor(
     private val diffViewerService: DiffViewerService get() = viewer ?: project.service()
 
     @Volatile private var terminalVirtualFile: OpenCodeTerminalVirtualFile? = null
-    @Volatile private var terminalEditor: OpenCodeTerminalFileEditor? = null
+    @Volatile private var terminalBackend: TerminalBackend? = null
     private var webVirtualFile: OpenCodeWebVirtualFile? = null
+    private var webOpening = false
+    private var terminalOpening = false
 
     @Volatile private var lastIdleNotification: Notification? = null
 
@@ -266,7 +250,7 @@ class OpenCodeService internal constructor(
     fun pasteToTerminal(text: String) = writeReference(connections.current, terminalVirtualFile, text)
 
     private fun writeReference(context: ConnectionContext, file: VirtualFile?, text: String): Boolean {
-        val writer = adapters.writer?.invoke() ?: terminalEditor?.let { TerminalTextWriter(it::sendText) }
+        val writer = adapters.writer?.invoke() ?: terminalBackend
         return text.isNotBlank() && connections.valid(context) && terminalVirtualFile === file && writer?.write(text) == true
     }
 
@@ -588,40 +572,16 @@ class OpenCodeService internal constructor(
         abandonTurns()
         ownedSessions.clear()
         sessionOwnershipKnown = false
-        terminateProcess()
         terminalVirtualFile?.let { OpenCodeTerminalFileEditorProvider.disposeWidget(it, project, notifyService = false) }
         terminalVirtualFile = null
-        terminalEditor = null
-        webVirtualFile?.let {
-            OpenCodeWebFileEditorProvider.unregisterCallback(it)
-            it.putUserData(OpenCodeWebVirtualFile.PASSWORD_KEY, null)
-        }
+        terminalBackend = null
+        terminalOpening = false
+        webVirtualFile?.let { WebModeSupport.close(project, it) }
         webVirtualFile = null
+        webOpening = false
         // Retain the review root until the next endpoint and working directory are known.
     }
 
-    /**
-     * Kills the TUI child process of the terminal widget.
-     *
-     * `waitFor` blocks for up to two seconds, so it only runs off the EDT; on the EDT the forced
-     * kill is handed to a background thread instead of freezing the UI.
-     */
-    private fun terminateProcess() {
-        try {
-            val process = terminalEditor?.terminalWidget?.processTtyConnector?.process
-            if (process?.isAlive != true) return
-            process.destroy()
-            if (ApplicationManager.getApplication().isDispatchThread) {
-                AppExecutorUtil.getAppExecutorService().execute {
-                    if (process.isAlive) process.destroyForcibly()
-                }
-            } else if (!process.waitFor(2, TimeUnit.SECONDS)) {
-                process.destroyForcibly()
-            }
-        } catch (e: Exception) {
-            logger.debug("[OpenCode] Could not terminate the terminal process: ${e.message}")
-        }
-    }
     private fun newConnection() {
         disconnectAndReset()
         showConnectionDialog()
@@ -687,6 +647,7 @@ class OpenCodeService internal constructor(
     }
 
     private fun focusTerminalUI() {
+        if (webOpening) return
         val file = terminalVirtualFile ?: webVirtualFile ?: return
         FileEditorManager.getInstance(project).openFile(file, true)
     }
@@ -694,26 +655,48 @@ class OpenCodeService internal constructor(
     private fun restoreUi(context: ConnectionContext, resume: Boolean = false) {
         val endpoint = context.endpoint ?: return
         if (!context.local && !context.web) return showRemoteStatus(context)
+        if (terminalOpening || webOpening) return
         if (terminalVirtualFile != null || webVirtualFile != null) return focusTerminalUI()
-        if (context.web) {
-            var opened: OpenCodeWebVirtualFile? = null
-            opened = adapters.openWeb(project, endpoint, { connections.valid(context) }) {
-                if (connections.valid(context) && webVirtualFile === opened) {
-                    opened?.putUserData(OpenCodeWebVirtualFile.PASSWORD_KEY, null)
-                    webVirtualFile = null
-                }
+        if (!context.web) return createTerminal(context, endpoint.port, resume)
+
+        val file = OpenCodeWebVirtualFile(
+            "OpenCode Web(${endpoint.port})", WebModeSupport.buildUrl(endpoint.host, endpoint.port)
+        )
+        fun current() = connections.valid(context) && webVirtualFile === file
+        fun failed() {
+            if (!current()) return
+            if (file.lifecycle != null) WebModeSupport.close(project, file)
+            if (!current()) return
+            webVirtualFile = null
+            webOpening = false
+            if (context.local) {
+                createTerminal(context, endpoint.port, resume)
+            } else {
+                sendNotification(
+                    "OpenCode Web unavailable",
+                    "Could not open the web editor for ${endpoint.host}:${endpoint.port}. The remote endpoint is retained.",
+                    NotificationType.WARNING
+                )
             }
-            if (!connections.valid(context)) return
-            webVirtualFile = opened
         }
-        // A local TUI always attaches to the local daemon. Never substitute it for a remote server.
-        if (context.local && opensTerminalTui(context.web, webVirtualFile != null)) {
-            createTerminal(context, endpoint.port, resume)
+        file.register(endpoint.password, ::failed) {
+            if (current()) {
+                webVirtualFile = null
+                webOpening = false
+            }
+        }
+        webVirtualFile = file
+        webOpening = true
+        adapters.openWeb(project, file, ::current) { opened ->
+            if (!current() || !webOpening) return@openWeb
+            webOpening = false
+            if (!opened) failed()
         }
     }
 
     private fun createTerminal(context: ConnectionContext, port: Int, resume: Boolean) {
         val wd = workspace(context)?.localRoot ?: return
+        terminalOpening = true
         connections.worker(context) {
             val shell = readShellPathSafely(ApplicationManager.getApplication().isDispatchThread) {
                 TerminalProjectOptionsProvider.getInstance(project).shellPath
@@ -726,10 +709,14 @@ class OpenCodeService internal constructor(
                 val binary = requireNotNull(context.binary) { "Reconnect to discover the OpenCode CLI." }
                 OpenCodeCommand.tui(binary, resume, family, wd)
             } catch (e: IllegalArgumentException) {
-                connections.ui(context) { Messages.showErrorDialog(project, e.message.orEmpty(), "OpenCode") }
+                connections.ui(context) {
+                    terminalOpening = false
+                    Messages.showErrorDialog(project, e.message.orEmpty(), "OpenCode")
+                }
                 return@worker
             }
             connections.ui(context) {
+                terminalOpening = false
                 if (terminalVirtualFile == null) openTerminal(context, port, wd, line)
             }
         }
@@ -737,25 +724,38 @@ class OpenCodeService internal constructor(
 
     private fun openTerminal(context: ConnectionContext, port: Int, wd: String, line: String) {
         val title = "$OPEN_CODE_TAB_PREFIX($port)"
-        // createLocalShellWidget() is deprecated; it only wraps createShellWidget(.., true, true) in
-        // a ShellTerminalWidget cast, so call the supported API directly and convert explicitly.
-        val w = ShellTerminalWidget.toShellJediTermWidgetOrThrow(
-            TerminalToolWindowManager.getInstance(project).createShellWidget(wd, title, true, true)
-        )
-        // Relative `@path` links belong to the terminal's working directory, not always project.basePath.
-        OpenCodeTerminalLinkFilter.install(project, w, wd)
-        val f = OpenCodeTerminalVirtualFile(title)
-        terminalVirtualFile = f
-        OpenCodeTerminalFileEditorProvider.registerWidget(f, w, project)
+        val backend = try {
+            TerminalBackend.create(project, wd, title)
+        } catch (error: Exception) {
+            logger.warn("Terminal unavailable: ${error.javaClass.simpleName}")
+            if (connections.valid(context)) sendNotification(
+                "OpenCode", "Could not create the terminal.", NotificationType.WARNING
+            )
+            return
+        }
+        if (!connections.valid(context)) return backend.dispose()
+        val file = OpenCodeTerminalVirtualFile(title)
+        terminalVirtualFile = file
+        OpenCodeTerminalFileEditorProvider.registerWidget(file, backend, project)
         connections.ui(context) {
-            if (terminalVirtualFile !== f) return@ui
-            val editor = FileEditorManager.getInstance(project).openFile(f, true)
-                .filterIsInstance<OpenCodeTerminalFileEditor>().firstOrNull() ?: return@ui
-            if (!connections.valid(context) || terminalVirtualFile !== f) return@ui
-            terminalEditor = editor
-            if (!FileEditorManager.getInstance(project).isFileOpen(f)) return@ui
-            w.executeCommand(line)
-            runCatching { FileEditorManagerEx.getInstanceEx(project).currentWindow?.setFilePinned(f, true) }
+            if (terminalVirtualFile !== file) return@ui
+            try {
+                val manager = FileEditorManager.getInstance(project)
+                val editors = manager.openFile(file, true)
+                if (!connections.valid(context) || terminalVirtualFile !== file) return@ui
+                check(editors.any { it is OpenCodeTerminalFileEditor } && manager.isFileOpen(file))
+                backend.launch(line)
+                if (!connections.valid(context) || terminalVirtualFile !== file) return@ui
+                terminalBackend = backend
+            } catch (error: Exception) {
+                if (terminalVirtualFile !== file) return@ui
+                OpenCodeTerminalFileEditorProvider.disposeWidget(file, project, notifyService = false)
+                terminalVirtualFile = null
+                FileEditorManager.getInstance(project).closeFile(file)
+                sendNotification("OpenCode", "Could not launch the terminal.", NotificationType.WARNING)
+                return@ui
+            }
+            runCatching { FileEditorManagerEx.getInstanceEx(project).currentWindow?.setFilePinned(file, true) }
         }
     }
 
