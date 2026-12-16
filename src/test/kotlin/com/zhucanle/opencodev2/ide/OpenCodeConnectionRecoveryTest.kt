@@ -81,37 +81,63 @@ class OpenCodeConnectionRecoveryTest : BasePlatformTestCase() {
         }
     }
 
-    fun testRejectedInfoSurfacesAuthenticationFailure() {
+    fun testRejectedInfoStopsRetriesAndOffersManualRecovery() {
         server.requireAuth("opencode", "different")
+        service.processConnectionChoice(ConnectionInfo(false, "127.0.0.1", server.activePort, "wrong", false))
+        retries.remove().run()
+        assertAuthenticationPaused()
         service.connectToSse()
         assertFalse(service.connected)
-        assertEquals(1, notifications.size)
+        assertEmpty(notifications)
         assertEquals(listOf("info"), server.requests.toList())
     }
 
-    fun testForbiddenSessionDoesNotAnnounceConnectionOrRetryWarning() {
+    fun testForbiddenSessionStopsAtOwnershipProbe() {
         server.setSessions("{}", 403)
-        service.connectToSse()
+        service.processConnectionChoice(ConnectionInfo(false, "127.0.0.1", server.activePort, "pw", false))
         retries.remove().run()
-        assertEquals(1, notifications.size)
-        assertFalse(service.connected)
-        assertEquals(listOf("info", "session", "info", "session"), server.requests.toList())
+        assertAuthenticationPaused()
+        assertEquals(listOf("info", "session"), server.requests.toList())
     }
 
-    fun testRemoteHeadlessWaitsForHandshakeAndReseedsAfterFailure() {
+    private fun assertAuthenticationPaused(): Runnable {
+        val warnings = captureWarnings()
+        checkNotNull(notifications.poll(3, java.util.concurrent.TimeUnit.SECONDS)).run()
+        assertTrue(warnings.single().contains("rejected the credentials"))
+        val prompt = notifications.poll(3, java.util.concurrent.TimeUnit.SECONDS)
+        assertNotNull("Offer a manual retry or a new connection", prompt)
+        assertFalse(service.connected)
+        assertEmpty("Rejected credentials must never be retried automatically", retries)
+        return checkNotNull(prompt)
+    }
+
+    fun testRejectedHandshakeRequiresNewGenerationAndDropsStalePrompt() {
         server.handshakeStatus = 401
         service.processConnectionChoice(ConnectionInfo(false, "127.0.0.1", server.activePort, "pw", false))
         assertEmpty(notifications)
         retries.remove().run()
-        val retry = checkNotNull(retries.poll(3, java.util.concurrent.TimeUnit.SECONDS))
-        assertFalse(service.connected)
-        assertEquals("Only the credential warning is queued", 1, notifications.size)
+        val oldPrompt = assertAuthenticationPaused()
         server.handshakeStatus = 200
-        retry.run()
+        server.requireAuth("opencode", "updated")
+        service.processConnectionChoice(ConnectionInfo(false, "127.0.0.1", server.activePort, "updated", false))
+        oldPrompt.run()
+        retries.remove().run()
         awaitConnection()
         assertNotNull(notifications.poll(3, java.util.concurrent.TimeUnit.SECONDS))
-        assertNotNull(notifications.poll(3, java.util.concurrent.TimeUnit.SECONDS))
+        assertEmpty(notifications)
         assertEquals(listOf("info", "session", "event", "info", "session", "event"), server.requests.toList())
+    }
+
+    fun testCredentialRevocationStopsEstablishedRemoteRecovery() {
+        service.processConnectionChoice(ConnectionInfo(false, "127.0.0.1", server.activePort, "pw", false))
+        retries.remove().run()
+        awaitConnection()
+        assertNotNull(notifications.poll(3, java.util.concurrent.TimeUnit.SECONDS))
+        server.setSessions("{}", 403)
+        server.closeStreams()
+        checkNotNull(retries.poll(3, java.util.concurrent.TimeUnit.SECONDS)).run()
+        assertAuthenticationPaused()
+        assertEquals(listOf("info", "session", "event", "info", "session"), server.requests.toList())
     }
 
     fun testInitialRemoteServerFailureWarnsOnceThenOffersRecovery() {

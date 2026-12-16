@@ -29,7 +29,7 @@ internal class ConnectionManager(
     private var listener: SseEventListener? = null
     private val policy = ReconnectPolicy()
     private var everConnected = false
-    private var authReported = false
+    private var credentialsRejected = false
     private var initialFailureReported = false
     @Volatile private var attempt = 0L
     @Volatile var successfulStreams = 0L
@@ -49,7 +49,7 @@ internal class ConnectionManager(
         listener = null
         connected = false
         everConnected = false
-        authReported = false
+        credentialsRejected = false
         initialFailureReported = false
         policy.reset()
         return current
@@ -111,19 +111,11 @@ internal class ConnectionManager(
     /** Each attempt owns exactly one handshake. A new stream always re-seeds ownership. */
     fun connect(context: ConnectionContext, client: OpenCodeApiClient, directory: String, events: Events) {
         val id = synchronized(this) {
-            if (!valid(context) || listener != null) return
+            if (!valid(context) || credentialsRejected || listener != null) return
             ++attempt
         }
         fun publish(action: () -> Unit) = synchronized(this) {
             if (valid(context) && id == attempt) action()
-        }
-        var rejected = false
-        fun reject() {
-            rejected = true
-            if (!authReported) {
-                authReported = true
-                events.rejected()
-            }
         }
         fun failed(status: Int? = null) {
             val retryId = ++attempt
@@ -132,13 +124,18 @@ internal class ConnectionManager(
                 connected = false
                 events.lost()
             }
-            if (!everConnected && !context.local && !rejected && !initialFailureReported) {
+            if (status == 401 || status == 403) {
+                // Only a manual retry or a new connection may start another credential generation.
+                credentialsRejected = true
+                events.rejected()
+                events.recover(ReconnectPolicy.Action.ASK_USER)
+                return
+            }
+            if (!everConnected && !context.local && !initialFailureReported) {
                 initialFailureReported = true
                 events.initialFailure(status)
             }
-            if (everConnected || context.local || !rejected) {
-                events.recover(policy.onFailure(context.local, System.currentTimeMillis()))
-            }
+            events.recover(policy.onFailure(context.local, System.currentTimeMillis()))
             worker(context, RETRY_INTERVAL_MS) {
                 if (attempt == retryId) connect(context, client, directory, events)
             }
@@ -153,7 +150,10 @@ internal class ConnectionManager(
                     directory,
                     // History, Git and read actions must never block EDT invalidation.
                     onEvent = { event -> if (valid(context) && id == attempt) events.event(event) },
-                    onError = { error -> publish { if (error is SseAuthException) reject() } },
+                    onError = { error ->
+                        // Invalidate the attempt before the matching onDisconnected can queue a retry.
+                        if (error is SseAuthException) publish { failed(error.statusCode) }
+                    },
                     onConnected = {
                         publish {
                             successfulStreams++
@@ -170,11 +170,7 @@ internal class ConnectionManager(
                 stream.connect()
             }
         } catch (error: Exception) {
-            publish {
-                val status = (error as? OpenCodeApiClient.HttpError)?.status
-                if (status == 401 || status == 403) reject()
-                failed(status)
-            }
+            publish { failed((error as? OpenCodeApiClient.HttpError)?.status) }
         }
     }
 
