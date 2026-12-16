@@ -93,9 +93,18 @@ Press `Cmd+\` (Mac) or `Ctrl+\` (Win/Linux) to open the connection dialog. Two m
   in an IDE tab backed by JCEF instead of the terminal tab. The choice is remembered along
   with the other connection settings. The web tab requires the `com.intellij.modules.jcef` module
   (available from **2026.2**) and a runtime with JCEF support. If the web tab cannot be opened,
-  the plugin falls back to a local OpenCode terminal; that terminal does not attach to a remote server.
+  a **local** connection falls back to the terminal. A **remote** connection keeps its server and
+  event stream; use Quick Launch to retry Web. A page load error after the editor opens stays
+  in the Web tab. Clipboard access depends on the browser.
 
-*Your last connection settings (address, mode, password) are remembered automatically.*
+Choose the **Local working directory** on the IDE machine. It is remembered per project. For a container
+or remote server, set **Remote workspace root** to the corresponding absolute server directory
+(for example, `C:\work\app` locally and `/workspace/app` remotely). Leave it blank for identical
+paths. The mapping applies to this connection and its retries; enter it again for a new connection.
+Both trees must already match: the plugin maps paths but does not synchronize files.
+
+Remote passwords are stored in the IDE Password Safe by host and port. Changing the address clears
+the field. If no matching saved password loads, enter the password for the new endpoint.
 
 ![Step 1: Launch OpenCode With Local Service](images/1.png)
 ![Step 1-1: Launch OpenCode With Remote Server](images/1-2.png)
@@ -115,6 +124,9 @@ The plugin will send:
 - **Editor selection**: `@path/to/file.kt#L10-25`
 - **Editor (no selection)**: `@path/to/file.kt`
 - **Project View selection**: an `@path` reference for each selected file or folder
+
+References use the active working directory. Ending a selection at the start of the next line
+does not include that line. A path with a double quote or line break cancels the whole paste.
 
 ![Step 3: Result in Terminal](images/3.png)
 
@@ -138,6 +150,14 @@ When OpenCode edits files, the plugin opens a native IDE diff viewer.
 - **Reject**: Restores the original content when it is available, or removes a confirmed new file.
   The action can be refused if the file or editor content changed after the review snapshot.
 - After a successful Accept or Reject, the viewer advances to the next pending file in the batch, if any.
+- **Reopen**: choose **Tools → Review Pending OpenCode Changes** after closing the diff. Pending
+  reviews are held in memory; changing the endpoint or workspace can clear them.
+
+Automatic review waits two seconds after turn end for late file claims. Files without a claim
+or with conflicting evidence may be omitted. Review supports UTF-8 text up to 1 MiB per file.
+An empty original is valid; an unknown original is preview-only. If Git is locked, the path
+is redirected, or the snapshot is stale, inspect the working tree before retrying. Reject may
+briefly lock the document for editing and requires atomic replacement for an existing file.
 
 ![Diff Viewer](images/5.png)
 
@@ -150,7 +170,7 @@ fails, or is interrupted.
 
 ### 6. Smart File Links
 
-File paths in the terminal output (e.g., `@src/main/kotlin/Main.kt#L10-20`) are clickable. Clicking them opens the file in the editor and highlights the referenced lines.
+In Classic, click a path such as `@src/main/kotlin/Main.kt#L10-20` to open the file and highlight the lines.
 
 ## Keyboard Shortcuts
 
@@ -169,6 +189,52 @@ The plugin uses a single terminal tab per project named **"OpenCode({port})"**.
 - Only one OpenCode terminal session per project
 - The terminal persists across plugin actions
 - Closing the terminal tab will create a new one on next launch
+- In a split editor, select a pane or use its switch button to move the live terminal there.
+  Only one pane displays it at a time.
+
+**Classic** is the default. To try **Reworked**, add `-Dopencode.experimental.reworked=true`
+under **Help → Edit Custom VM Options** and restart the IDE. If the required APIs are missing
+or creation fails, the plugin uses Classic. Reworked lacks OpenCode-specific clickable links.
+Remove the option and restart to return to Classic.
+
+### Shell and workspace support
+
+| IDE host | Local terminal target | Requirements |
+|---|---|---|
+| macOS / Linux | Native CLI, e.g. Bash or Zsh | Make the v2 executable visible to the IDE. |
+| Windows | CMD, Windows PowerShell, pwsh, Git Bash, Cygwin | Discovery and terminal launch use the same Windows CLI entry point. `.cmd` and `.bat` wrappers run through CMD. |
+| Windows with WSL | Windows CLI through interop | Use Windows drive paths, standard `/mnt/<drive>` mounts, `/bin/sh`, `tr` and enabled Windows interop. |
+
+For a Linux service inside WSL, choose **Remote server** and map the workspace instead.
+For UNC working directories, use PowerShell with a native Windows executable or map a drive.
+Avoid `"`, `%` and `!` in paths passed to CMD. Shell profiles can still change the CLI environment.
+
+### What has been tested
+
+The macOS tests use IDEA Community 2024.2.6. The opt-in `RealServerIntegrationTest` connected to
+`opencode serve` v2.4.5 and established an event stream. Shell probes ran Bash, Zsh, sh and pwsh with a
+temporary CLI; fish also ran the outer-shell WSL simulation. A macOS IDEA 2026.2.2 sandbox
+exercised Reworked shell input, resize, split, paste and close. These checks do not establish
+interactive TUI or live JCEF behavior. The reported `2026l` output was not reproduced.
+Native Linux, Windows and actual WSL interop still need validation.
+
+On **Windows**, with JDK 21 selected, run from the repository root in PowerShell:
+
+```powershell
+Get-Command cmd.exe, powershell.exe, pwsh.exe
+Test-Path 'C:\Program Files\Git\bin\bash.exe'
+Test-Path 'C:\cygwin64\bin\bash.exe'
+wsl.exe --list --verbose
+$env:OPENCODE_TEST_WSL = '1'
+.\gradlew.bat test --tests "*ShellCommandTest.windowsWrapperAndDiscoveryUseTheSameScript" --no-build-cache --rerun-tasks
+```
+
+The test runs CMD and Windows PowerShell. It omits missing pwsh or Bash installations and
+uses the default WSL distribution only with the flag above. Check the preflight results before
+claiming full coverage. The temporary `.cmd` checks discovery, `--continue` and a Unicode
+working directory. For a live check, select each shell in **Settings → Tools → Terminal**,
+open a fresh local tab and compare its port with `opencode service status` from the Windows CLI.
+Confirm that a selection from the chosen workspace opens the intended file.
 
 ## Troubleshooting
 
