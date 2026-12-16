@@ -1,5 +1,6 @@
 package com.zhucanle.opencodev2.ide.session
 
+import com.intellij.openapi.application.ApplicationListener
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.runWriteAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -54,6 +55,46 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
             resolvedBefore = "original", resolvedAfter = "AI edit")
         assertFalse(reject(entry))
         assertEquals("later user edit", VfsUtil.loadText(file))
+    }
+
+    fun testRejectPreservesSameSizeRewriteBeforeRestore() = checkLateRewrite(created = false)
+
+    fun testRejectPreservesSameSizeRewriteBeforeDelete() = checkLateRewrite(created = true)
+
+    private fun checkLateRewrite(created: Boolean) {
+        val prefix = "x".repeat(16 * 1024)
+        val vf = createFile("late.txt", prefix + "AI edit")
+        val path = File(vf.path).toPath()
+        val time = Files.getLastModifiedTime(path)
+        val stamp = vf.modificationStamp
+        val status = if (created) "added" else "modified"
+        val entry = DiffEntry(vf.path, FileDiff(vf.path, "", 1, 0, status),
+            resolvedBefore = if (created) "" else "original", resolvedAfter = prefix + "AI edit",
+            isCreatedExplicitly = created)
+        var rewritten = false
+        ApplicationManager.getApplication().addApplicationListener(object : ApplicationListener {
+            override fun beforeWriteActionStart(action: Any) {
+                if (rewritten) return
+                rewritten = true
+                Files.writeString(path, prefix + "my edit")
+                Files.setLastModifiedTime(path, time)
+                assertEquals(time, Files.getLastModifiedTime(path))
+                assertEquals(stamp, vf.modificationStamp)
+            }
+        }, testRootDisposable)
+        val result = reject(entry)
+        assertTrue("Expected a write action after background preparation", rewritten)
+        assertFalse(result)
+        assertEquals(prefix + "my edit", Files.readString(path))
+    }
+
+    fun testRejectRefusesOversizedUtf8Snapshot() {
+        val content = "é".repeat(512 * 1024 + 1)
+        val vf = createFile("oversized.txt", content)
+        val entry = DiffEntry(vf.path, FileDiff(vf.path, "", 1, 1, "modified"),
+            resolvedBefore = "original", resolvedAfter = content)
+        assertFalse(reject(entry))
+        assertEquals(content, File(vf.path).readText())
     }
 
     fun testRejectPreservesUnsavedEdit() {

@@ -31,6 +31,7 @@ import org.jetbrains.annotations.VisibleForTesting
 
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.attribute.BasicFileAttributes
@@ -1173,7 +1174,9 @@ open class SessionManager(private val project: Project) : Disposable {
         if (vf == null || (!entry.isNewFile && entry.resolvedBefore == null)) return false
         val stamp = runReadAction { vf.modificationStamp }
         val before = Files.readAttributes(target, BasicFileAttributes::class.java)
-        if (Files.readString(target) != entry.resolvedAfter) return false
+        if (before.size() > MAX_SNAPSHOT_BYTES || entry.resolvedAfter.length > MAX_SNAPSHOT_BYTES) return false
+        val expectedBytes = entry.resolvedAfter.toByteArray()
+        if (before.size() != expectedBytes.size.toLong() || !matchesDiskBytes(target, expectedBytes)) return false
         val expectedDocument = StringUtil.convertLineSeparators(entry.resolvedAfter)
         var success = false
         ApplicationManager.getApplication().invokeAndWait {
@@ -1188,6 +1191,8 @@ open class SessionManager(private val project: Project) : Disposable {
                     val now = Files.readAttributes(target, BasicFileAttributes::class.java)
                     if (before.fileKey() != now.fileKey() || before.size() != now.size() ||
                         before.lastModifiedTime() != now.lastModifiedTime()) return@runWriteAction
+                    // A same-size external edit can preserve timestamps and bypass VFS notifications.
+                    if (!matchesDiskBytes(target, expectedBytes)) return@runWriteAction
                     if (entry.isNewFile) vf.delete(this@SessionManager) else VfsUtil.saveText(vf, entry.beforeContent)
                     finish()
                     success = true
@@ -1195,6 +1200,21 @@ open class SessionManager(private val project: Project) : Disposable {
             }
         }
         return success
+    }
+
+    private fun matchesDiskBytes(target: Path, expected: ByteArray): Boolean {
+        if (expected.size > MAX_SNAPSHOT_BYTES) return false
+        Files.newInputStream(target, NOFOLLOW_LINKS).use { input ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            var offset = 0
+            while (offset < expected.size) {
+                val count = minOf(buffer.size, expected.size - offset)
+                if (input.readNBytes(buffer, 0, count) != count ||
+                    !java.util.Arrays.equals(buffer, 0, count, expected, offset, offset + count)) return false
+                offset += count
+            }
+            return input.read() == -1
+        }
     }
 
     // ==================== Queries ====================
