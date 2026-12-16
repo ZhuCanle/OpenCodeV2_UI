@@ -70,9 +70,8 @@ class RealProcessIntegrationTest : BasePlatformTestCase() {
         val entries = sm.processDiffs(diffs, snapshot)
         assertTrue(entries.isNotEmpty())
 
-        // In test environment, provide fallback explicitly
-        val resolvedBefore = sm.resolveBeforeContent(relPath, diffs.first(), snapshot)
-        val entry = entries.first().copy(resolvedBefore = resolvedBefore)
+        val entry = entries.first()
+        assertEquals("Initial Content", entry.resolvedBefore)
 
         // 4. Test REJECT
         // Expectation: File reverts to "Initial Content"
@@ -156,18 +155,16 @@ class RealProcessIntegrationTest : BasePlatformTestCase() {
                 status = "modified"
             )
         )
-        val entries = sm.processDiffs(diffs, snapshot)
+        val entries = sm.processDiffs(diffs, snapshot.copy(capturedBeforeContent = mapOf(relPath to "")))
         assertNotEmpty(entries)
         val entry = entries.first()
 
         // Verify isNewFile logic (Strict check)
         assertFalse("Should NOT be considered new file", entry.isNewFile)
 
-        // Provide before content (empty) explicitly
-        val resolvedEntry = entry.copy(resolvedBefore = "")
-
         val latch = CountDownLatch(1)
-        sm.rejectDiff(resolvedEntry) {
+        sm.rejectDiff(entry) {
+            assertTrue(it)
             latch.countDown()
         }
         waitForLatch(latch)

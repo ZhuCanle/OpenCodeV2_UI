@@ -93,13 +93,6 @@ open class SessionManager(private val project: Project) : Disposable {
      */
     private val gapChangedFiles = ConcurrentHashMap.newKeySet<String>()
 
-    /**
-     * VFS signals observed after a turn ended (typically the refresh the diff pipeline performs).
-     * They only serve as affinity hints for late diffs and are cleared at the next turn start.
-     */
-    private val lateVfsChangedFiles = ConcurrentHashMap.newKeySet<String>()
-    private val lateAiCreatedFiles = ConcurrentHashMap.newKeySet<String>()
-
     // A deletion invalidates creation evidence for every turn already started, even when
     // another session starts before the old diff arrives. Guarded by scopeLock.
     private val deletedThroughTurn = LinkedHashMap<String, Int>()
@@ -110,7 +103,7 @@ open class SessionManager(private val project: Project) : Disposable {
     }
 
     private fun revokeCreation(path: String) = synchronized(scopeLock) {
-        lateAiCreatedFiles.remove(path)
+        latestExecution.values.forEach { it.created.remove(path) }
         if (pendingDiffs[path]?.isNewFile == true) pendingDiffs.remove(path)
         val turn = turnCounter.get()
         if (turn == 0) return@synchronized
@@ -142,6 +135,9 @@ open class SessionManager(private val project: Project) : Disposable {
     private class ReviewExecution(val number: Int) {
         val userEdits = mutableSetOf<String>()
         val published = mutableMapOf<String, DiffEntry>()
+        val claims = mutableSetOf<String>()
+        val changed = mutableSetOf<String>()
+        val created = mutableSetOf<String>()
     }
 
     private val latestExecution = ConcurrentHashMap<String, ReviewExecution>()
@@ -151,7 +147,9 @@ open class SessionManager(private val project: Project) : Disposable {
     private var expiredThrough = 0
 
     // Guarded by scopeLock.
-    private fun claim(path: String, number: Int) {
+    private fun claim(path: String, execution: ReviewExecution) {
+        val number = execution.number
+        execution.claims.add(path)
         if (number <= expiredThrough || number <= (fileClaims[path] ?: 0)) return
         fileClaims.remove(path)
         fileClaims[path] = number
@@ -165,7 +163,8 @@ open class SessionManager(private val project: Project) : Disposable {
     /** Late step files have already passed the same scope filter as active-turn edits. */
     internal fun reserveStepFiles(snapshot: TurnSnapshot) = synchronized(scopeLock) {
         if (snapshot.sessionId != null && isCurrentTurn(snapshot)) {
-            snapshot.serverEditedFiles.forEach { claim(it, snapshot.turnNumber) }
+            val execution = latestExecution[snapshot.sessionId] ?: return@synchronized
+            snapshot.serverEditedFiles.forEach { raw -> reviewKey(raw)?.let { claim(it, execution) } }
         }
     }
 
@@ -207,6 +206,8 @@ open class SessionManager(private val project: Project) : Disposable {
     internal fun referencePath(file: String): String =
         currentBasePath()?.let { WorkspacePaths(it).reference(file) } ?: PathUtil.toSystemIndependentPath(file)
 
+    internal fun reviewKey(file: String): String? = PathUtil.reviewKey(currentBasePath(), file)
+
     fun isCurrentScope(version: Int?): Boolean = version == null || version == scopeVersion.get()
 
     fun isCurrentTurn(snapshot: TurnSnapshot): Boolean = isCurrentScope(snapshot.scopeVersion) &&
@@ -244,9 +245,7 @@ open class SessionManager(private val project: Project) : Disposable {
     }
 
     private fun absolutePathOf(filePath: String): String? {
-        val normalized = PathUtil.toSystemIndependentPath(filePath)
-        if (File(normalized).isAbsolute) return normalized
-        return PathUtil.resolveLiteralPath(currentBasePath(), normalized)
+        return PathUtil.resolveLiteralPath(currentBasePath(), filePath)
     }
 
     /** True when [filePath] (relative or absolute) belongs to this window's project. */
@@ -309,14 +308,21 @@ open class SessionManager(private val project: Project) : Disposable {
     private val vfsListener = object : VirtualFileListener {
         override fun fileCreated(event: VirtualFileEvent) {
             if (!acceptsChange(event.file)) return
-            // Record creation event - will be cross-checked with serverEditedFiles later
-            // to determine if it's truly AI-created or user-created
             val relPath = PathUtil.relativizeToProject(currentBasePath(), event.file.path)
-            if (turns.isEmpty()) {
-                // A preceding deletion or edit makes this a replacement, not proof of absence.
-                if (relPath !in lateVfsChangedFiles) lateAiCreatedFiles.add(relPath)
-            } else {
-                turns.values.forEach { it.aiCreatedFiles.add(relPath) }
+            synchronized(scopeLock) {
+                // A refresh may belong to an ended execution even while another session is busy.
+                // Never give ambiguous creation evidence to every active session.
+                val claimedBy = fileClaims[relPath]
+                val owner = if (claimedBy != null) {
+                    latestExecution.values.singleOrNull { relPath in it.claims }?.takeIf { it.number == claimedBy }
+                } else {
+                    latestExecution.values.singleOrNull()
+                }
+                if (event.isFromRefresh && owner != null && relPath !in owner.changed &&
+                    !creationRevoked(relPath, owner.number)) {
+                    owner.created.add(relPath)
+                    turns.values.firstOrNull { it.number == owner.number }?.aiCreatedFiles?.add(relPath)
+                }
             }
             onVfsChange(event.file)
             logger.info("[Turn ${turnNumbers()}] VFS fileCreated: $relPath")
@@ -365,10 +371,12 @@ open class SessionManager(private val project: Project) : Disposable {
     private fun onVfsChange(file: VirtualFile?) {
         if (file == null) return
         val relativePath = PathUtil.relativizeToProject(currentBasePath(), file.path)
+        synchronized(scopeLock) {
+            latestExecution.values.forEach { it.changed.add(relativePath) }
+        }
         if (turns.isEmpty()) {
             // Gap: remember it so the next turn's baseline includes the change.
             if (gapChangedFiles.add(relativePath)) {
-                lateVfsChangedFiles.add(relativePath)
                 logger.info("[Turn -] Detected VFS change outside a turn: $relativePath")
             }
             return
@@ -409,12 +417,7 @@ open class SessionManager(private val project: Project) : Disposable {
                 gapChangedFiles.removeAll(gap.toSet())
             }
         }
-        synchronized(scopeLock) {
-            if (!current() || generation != turnVersion.get()) return false
-            lateVfsChangedFiles.clear()
-            lateAiCreatedFiles.clear()
-        }
-
+        if (!current() || generation != turnVersion.get()) return false
         val checkout = GitCheckoutBaseline.capture(currentBasePath())
         val state = TurnState(number, createSystemLabel("OpenCode Turn #$number Start"), version, generation, checkout)
         state.knownAtStart = lastKnownFileStates.snapshot()
@@ -479,11 +482,11 @@ open class SessionManager(private val project: Project) : Disposable {
      * Called when OpenCode edits a file (from the `session.step.ended` SSE event's `files[]`).
      */
     fun onFileEdited(sessionId: String, filePath: String, current: () -> Boolean = { true }) {
-        if (!isOwnedChange(filePath)) {
+        val relativePath = reviewKey(filePath) ?: return
+        if (!isOwnedChange(relativePath)) {
             logger.info("[Scope] Ignoring server-reported edit outside the project: $filePath")
             return
         }
-        val relativePath = PathUtil.relativizeToProject(currentBasePath(), filePath)
         val state = turns[sessionId]
         if (state == null) {
             logger.debug("[Session $sessionId] Server reported an edit outside a turn: $relativePath")
@@ -491,7 +494,8 @@ open class SessionManager(private val project: Project) : Disposable {
         }
         synchronized(scopeLock) {
             if (!current() || turns[sessionId] !== state) return
-            claim(relativePath, state.number)
+            val execution = latestExecution[sessionId]?.takeIf { it.number == state.number } ?: return
+            claim(relativePath, execution)
             state.serverEditedFiles.add(relativePath)
         }
         logger.info("[Turn #${state.number}] Server reported edit: $relativePath")
@@ -532,19 +536,40 @@ open class SessionManager(private val project: Project) : Disposable {
         extraVfsEvents: Set<String> = emptySet(),
         extraAiCreatedFiles: Set<String> = emptySet()
     ): List<DiffEntry> {
+        val files = snapshot.serverEditedFiles.mapNotNullTo(linkedSetOf(), ::reviewKey)
+        val scoped = synchronized(scopeLock) {
+            if (!isCurrentTurn(snapshot)) return emptyList()
+            val execution = snapshot.sessionId?.let { latestExecution[it] }
+            // Only synthetic snapshots lack an execution. Live turns must never use unscoped hints.
+            val changed = execution?.changed ?: extraVfsEvents
+            val created = execution?.created ?: extraAiCreatedFiles
+            snapshot.copy(
+                serverEditedFiles = files,
+                vfsChangedFiles = snapshot.vfsChangedFiles + files.filter { it in changed },
+                aiCreatedFiles = snapshot.aiCreatedFiles + files.filter { it in created }
+            )
+        }
+        val normalized = serverDiffs.mapNotNull { diff ->
+            val path = reviewKey(diff.file) ?: return@mapNotNull null
+            if (path == diff.file) diff else diff.copy(file = path)
+        }
+        return resolveDiffs(normalized, scoped)
+    }
+
+    private fun resolveDiffs(serverDiffs: List<FileDiff>, snapshot: TurnSnapshot): List<DiffEntry> {
         val candidates = currentCandidates(snapshot)
         if (candidates.isEmpty()) return emptyList()
         val baseline = snapshot.gitCheckout
         val checkout = baseline?.latestCheckout()
         if (baseline == null || checkout == null) {
-            return processDiffs(serverDiffs, snapshot, extraVfsEvents, extraAiCreatedFiles)
+            return processDiffs(serverDiffs, snapshot, emptySet())
         }
         if (checkout !is GitCheckoutBaseline.History.Checkout) return emptyList()
 
         logger.info("[Turn #${snapshot.turnNumber}] Checkout detected; comparing against ${checkout.revision}")
         val claims = snapshot.serverEditedFiles.toMutableSet()
         val captured = snapshot.capturedBeforeContent.toMutableMap()
-        val created = (snapshot.aiCreatedFiles + extraAiCreatedFiles).toMutableSet()
+        val created = snapshot.aiCreatedFiles.toMutableSet()
         val checkoutAbsent = mutableSetOf<String>()
         val adjusted = serverDiffs.associateBy { it.file }.toMutableMap()
         for (path in candidates) {
@@ -616,7 +641,7 @@ open class SessionManager(private val project: Project) : Disposable {
             aiCreatedFiles = created
         )
         if (baseline.latestCheckout() != checkout || !isCurrentTurn(snapshot)) return emptyList()
-        val entries = processDiffs(adjusted.values.toList(), rebased, extraVfsEvents, emptySet(), checkoutAbsent)
+        val entries = processDiffs(adjusted.values.toList(), rebased, checkoutAbsent)
         if (baseline.latestCheckout() != checkout) {
             synchronized(scopeLock) {
                 entries.forEach { if (pendingDiffs[it.file] === it) pendingDiffs.remove(it.file) }
@@ -629,9 +654,7 @@ open class SessionManager(private val project: Project) : Disposable {
     private fun processDiffs(
         serverDiffs: List<FileDiff>,
         snapshot: TurnSnapshot,
-        extraVfsEvents: Set<String>,
-        extraAiCreatedFiles: Set<String>,
-        checkoutAbsent: Set<String> = emptySet()
+        checkoutAbsent: Set<String>
     ): List<DiffEntry> {
         val version = snapshot.scopeVersion ?: scopeVersion.get()
         val generation = snapshot.turnVersion ?: turnVersion.get()
@@ -644,10 +667,10 @@ open class SessionManager(private val project: Project) : Disposable {
         val filteredEntries = snapshot.serverEditedFiles.mapNotNull { path ->
             if (!isCurrentCandidate(snapshot, path) || !isOwnedChange(path) || path in gitTouched) return@mapNotNull null
             val wire = reported[path]
-            val created = path in snapshot.aiCreatedFiles || path in extraAiCreatedFiles
+            val created = path in snapshot.aiCreatedFiles
             if (wire == null) {
                 if (path.startsWith(".idea/") || path.contains("idea-sandbox")) return@mapNotNull null
-                if (!created && path !in snapshot.vfsChangedFiles && path !in extraVfsEvents &&
+                if (!created && path !in snapshot.vfsChangedFiles &&
                     path !in snapshot.capturedBeforeContent) return@mapNotNull null
             }
             val after = readSnapshot(path)
@@ -736,16 +759,6 @@ open class SessionManager(private val project: Project) : Disposable {
         return snapshot.knownFileStates[path]?.let(::checked)
     }
 
-    /**
-     * VFS changes seen after the last turn ended (late refresh hints).
-     *
-     * Production reads the per-turn snapshot for turn data; these sets only carry the signals that
-     * arrive once the turn is already closed.
-     */
-    fun getLiveVfsChangedFiles(): Set<String> = lateVfsChangedFiles.toSet()
-
-    fun getLiveAiCreatedFiles(): Set<String> = lateAiCreatedFiles.toSet()
-    
     fun getKnownFilePaths(): Set<String> {
         return lastKnownFileStates.snapshot().keys.filter { isOwnedChange(it) }.toSet()
     }
@@ -843,6 +856,10 @@ open class SessionManager(private val project: Project) : Disposable {
      */
     fun rejectDiff(entry: DiffEntry, onComplete: ((Boolean) -> Unit)? = null) {
         val app = ApplicationManager.getApplication()
+        if (!isPending(entry)) {
+            app.invokeLater { onComplete?.invoke(false) }
+            return
+        }
         val (base, version) = synchronized(scopeLock) { currentBasePath() to scopeVersion.get() }
         AppExecutorUtil.getAppExecutorService().submit {
             val success = try {
@@ -866,12 +883,7 @@ open class SessionManager(private val project: Project) : Disposable {
         if (!entry.canApply || !FileSnapshotStore.validText(entry.beforeContent)) return false
         val fs = LocalFileSystem.getInstance()
         val vf = fs.refreshAndFindFileByPath(absolute)
-        fun stillCurrent(): Boolean {
-            val pending = pendingDiffs[path]
-            if (entry.isNewFile && entry.scopeVersion != null && pending !== entry) return false
-            return !project.isDisposed && isCurrentScope(version) && isCurrentScope(entry.scopeVersion) &&
-                (pending == null || pending == entry)
-        }
+        fun stillCurrent() = !project.isDisposed && isCurrentScope(version) && isPending(entry)
 
         fun finish() = synchronized(scopeLock) {
             if (!stillCurrent()) return@synchronized
@@ -938,8 +950,8 @@ open class SessionManager(private val project: Project) : Disposable {
                 if (!canMutate()) return false
                 Files.delete(target)
             } else {
-                if (!sameTarget()) return false
-                if (!restoreFile(target, entry.beforeContent.toByteArray(), ::canMutate)) return false
+                if (!sameTarget() || !stillCurrent()) return false
+                if (!restoreFile(target, entry.beforeContent.toByteArray(), ::canMutate, ::stillCurrent)) return false
             }
             finish()
             // Only the worker waits for refresh. Keep the document protected until VFS has applied the change.
@@ -954,7 +966,12 @@ open class SessionManager(private val project: Project) : Disposable {
         }
     }
 
-    private fun restoreFile(target: Path, bytes: ByteArray, canMutate: (() -> Boolean) -> Boolean): Boolean {
+    private fun restoreFile(
+        target: Path,
+        bytes: ByteArray,
+        canMutate: (() -> Boolean) -> Boolean,
+        stillCurrent: () -> Boolean
+    ): Boolean {
         val temporary = Files.createTempFile(target.parent, ".opencode-", ".tmp")
         val key = Files.readAttributes(temporary, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
         fun ownsTemporary(): Boolean {
@@ -964,7 +981,7 @@ open class SessionManager(private val project: Project) : Disposable {
         }
         var moved = false
         try {
-            if (!ownsTemporary()) return false
+            if (!ownsTemporary() || !stillCurrent()) return false
             Files.write(temporary, bytes, WRITE, NOFOLLOW_LINKS)
             Files.getFileAttributeView(target, PosixFileAttributeView::class.java, NOFOLLOW_LINKS)?.let {
                 val permissions = it.readAttributes().permissions()
@@ -972,7 +989,7 @@ open class SessionManager(private val project: Project) : Disposable {
                     .setPermissions(permissions)
             }
             fun verifiedTemporary() = ownsTemporary() && matchesDiskBytes(temporary, bytes)
-            if (!canMutate(::verifiedTemporary) || !ownsTemporary()) return false
+            if (!canMutate(::verifiedTemporary) || !ownsTemporary() || !stillCurrent()) return false
             Files.move(temporary, target, ATOMIC_MOVE, REPLACE_EXISTING)
             moved = true
             return true
@@ -999,7 +1016,7 @@ open class SessionManager(private val project: Project) : Disposable {
     // ==================== Queries ====================
 
     fun getDiffForFile(path: String): DiffEntry? {
-        val relativePath = PathUtil.relativizeToProject(currentBasePath(), path)
+        val relativePath = reviewKey(path) ?: return null
         return pendingDiffs[relativePath]
     }
 
@@ -1029,8 +1046,6 @@ open class SessionManager(private val project: Project) : Disposable {
         expiredThrough = 0
         turns.clear()
         gapChangedFiles.clear()
-        lateVfsChangedFiles.clear()
-        lateAiCreatedFiles.clear()
         deletedThroughTurn.clear()
         evictedThroughTurn = 0
         lastKnownFileStates.clear()

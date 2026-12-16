@@ -138,6 +138,11 @@ object PathUtil {
     }
 
     /** Review entries already contain file names, not quoted command-line arguments. */
+    internal fun reviewKey(basePath: String?, filePath: String): String? {
+        val absolute = resolveLiteralPath(basePath, filePath) ?: return null
+        return relativizeToProject(basePath, absolute)
+    }
+
     internal fun resolveLiteralPath(basePath: String?, filePath: String): String? {
         if (filePath.isEmpty()) return null
         val normalizedInput = FileUtil.toSystemIndependentName(filePath)

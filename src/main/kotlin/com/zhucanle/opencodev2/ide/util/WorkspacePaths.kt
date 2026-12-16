@@ -20,14 +20,18 @@ internal class WorkspacePaths(local: String, remote: String? = null) {
         // Downstream VFS and review keys normalize backslashes. A POSIX literal would alias
         // another file, even when the IDE and service use the same local root.
         if ('\\' in file && !windows(serviceRoot)) return null
-        if (!mapped) return file
         val path = if (windows(serviceRoot)) PathUtil.toOpenCodeServerPath(file) else file
+        if (!mapped) {
+            val local = descendant(serviceRoot, path)?.trimStart('/') ?: path
+            return PathUtil.reviewKey(localRoot, local)
+        }
         val relative = when {
             path.startsWith('/') || drive.containsMatchIn(path) -> descendant(serviceRoot, path) ?: return null
             else -> path
         }
-        return relative.takeUnless { it.split('/').any { part -> part == ".." || part.isEmpty() } ||
-            drivePrefix.containsMatchIn(it) }
+        val parts = relative.split('/')
+        if (parts.any { it == ".." || it.isEmpty() } || parts.last() == ".") return null
+        return parts.filterNot { it == "." }.joinToString("/").takeUnless { drivePrefix.containsMatchIn(it) }
     }
 
     fun localLink(file: String): String? {

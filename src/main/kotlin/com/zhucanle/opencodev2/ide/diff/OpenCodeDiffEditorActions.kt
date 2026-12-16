@@ -83,7 +83,7 @@ internal class RejectFromDiffEditorAction(
 
         val sessionManager = project.service<SessionManager>()
         val entry = displayedEntry
-        if (sessionManager.getDiffForFile(filePath) !== entry) {
+        if (!sessionManager.isPending(entry)) {
             Messages.showWarningDialog(project, "This diff is out of date. Review the latest diff before rejecting.", "Reject Failed")
             return
         }
@@ -116,6 +116,10 @@ internal class RejectFromDiffEditorAction(
         )
 
         if (confirm != Messages.YES) return
+        if (!sessionManager.isPending(entry)) {
+            Messages.showWarningDialog(project, "This review has already changed or closed.", "Reject Failed")
+            return
+        }
 
         val before = batch.remaining(sessionManager)
         val previousIndex = findEntryIndex(before, filePath)

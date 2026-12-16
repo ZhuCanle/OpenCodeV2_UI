@@ -331,8 +331,8 @@ class OpenCodeService internal constructor(
                 edits.forEach { sessionManager.onFileEdited(sessionId, it, current) }
                 // The step can arrive after onTurnEnd froze the snapshot. Carry its scoped file
                 // claims through the barrier before onMessageId can start the diff pipeline.
-                val files = edits.filter { sessionManager.isOwnedChange(it) }
-                    .map { sessionManager.referencePath(it) }.toSet()
+                val files = edits.mapNotNull { sessionManager.reviewKey(it) }
+                    .filter { sessionManager.isOwnedChange(it) }.toSet()
                 publish { turnTracker.onMessageId(sessionId, event.assistantMessageID, files) }
             }
             else -> {}
@@ -364,11 +364,11 @@ class OpenCodeService internal constructor(
     }
 
     /** Refreshes the VFS for [files] so late external edits (and deletions) become visible. */
-    private fun forceVfsRefresh(files: Set<String>, basePath: String) {
+    internal fun forceVfsRefresh(files: Set<String>, basePath: String) {
         if (files.isEmpty()) return
         try {
             val ioFiles = files.mapNotNull { relativePath ->
-                PathUtil.resolveToSystemIndependentPath(basePath, relativePath)?.let { absolutePath ->
+                PathUtil.resolveLiteralPath(basePath, relativePath)?.let { absolutePath ->
                     val ioFile = java.io.File(absolutePath)
                     // A deleted file is not refreshable; refresh its parent so the deletion is seen.
                     if (!ioFile.exists()) ioFile.parentFile else ioFile
@@ -410,12 +410,7 @@ class OpenCodeService internal constructor(
                 if (candidates.isEmpty()) return@submit
                 forceVfsRefresh(candidates, paths.localRoot)
 
-                // Capture any late VFS events triggered by the refresh.
-                val lateVfsEvents = manager.getLiveVfsChangedFiles()
-                val lateAiCreatedFiles = manager.getLiveAiCreatedFiles()
-
-                // 2. Resolve this turn's entries (SessionManager owns the rescue/filter logic).
-                val entries = manager.getProcessedDiffs(diffs, snapshot, lateVfsEvents, lateAiCreatedFiles)
+                val entries = manager.getProcessedDiffs(diffs, snapshot)
                 if (entries.isEmpty()) {
                     logger.info("[OpenCode] Turn #${snapshot.turnNumber} No diffs to show after processing.")
                     return@submit

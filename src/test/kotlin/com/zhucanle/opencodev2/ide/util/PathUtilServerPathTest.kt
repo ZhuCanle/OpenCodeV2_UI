@@ -11,6 +11,21 @@ import org.junit.Test
  */
 class PathUtilServerPathTest {
     @Test
+    fun serviceFileUnifiesDotSegmentsWithoutInterpretingLiteralNames() {
+        val local = WorkspacePaths("/repo")
+        val mapped = WorkspacePaths("/repo", "/srv/repo")
+        for (name in listOf("a.txt", " file.txt ", "\"x\"", ".hidden", "a#1:[x]")) {
+            assertEquals(name, local.serviceFile("./$name"))
+            assertEquals(name, local.serviceFile("/repo/./$name"))
+            assertEquals(name, mapped.serviceFile("/srv/repo/./$name"))
+            assertEquals("dir/$name", mapped.serviceFile("./dir/./$name"))
+        }
+        assertEquals(null, mapped.serviceFile("./../escape"))
+        assertEquals(null, mapped.serviceFile("./C:/escape"))
+        assertEquals("a.txt", WorkspacePaths("D:/repo").serviceFile("D:\\repo\\.\\a.txt"))
+    }
+
+    @Test
     fun literalPosixBackslashCannotClaimAnotherFile() {
         val paths = WorkspacePaths("D:/repo", "/srv/repo")
         assertEquals(null, paths.serviceFile("a\\b.kt"))

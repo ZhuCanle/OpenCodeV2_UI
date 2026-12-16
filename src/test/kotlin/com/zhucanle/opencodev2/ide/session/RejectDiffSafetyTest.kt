@@ -63,9 +63,9 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
     }
 
     fun testRejectPreservesLaterSavedEdit() {
-        val file = createFile("saved.txt", "later user edit")
-        val entry = DiffEntry(file.path, FileDiff(file.path, "", 1, 1, status = "modified"),
-            resolvedBefore = "original", resolvedAfter = "AI edit")
+        val file = createFile("saved.txt", "AI edit")
+        val entry = pending(file.name, "modified")
+        runWriteAction { VfsUtil.saveText(file, "later user edit") }
         assertFalse(reject(entry))
         assertEquals("later user edit", VfsUtil.loadText(file))
     }
@@ -109,6 +109,141 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         saveUserEdit(file)
         assertEmpty(manager.getProcessedDiffs(emptyList(), snapshot))
         assertNull(manager.getDiffForFile(file.name))
+    }
+
+    fun testDotClaimAndAbsoluteWirePathCannotBypassSavedEdit() {
+        val file = createFile(" file.txt", "AI edit")
+        manager.onTurnStart("s")
+        manager.onFileEdited("s", "./${file.name}")
+        val snapshot = checkNotNull(manager.onTurnEnd("s"))
+        saveUserEdit(file)
+        val wire = listOf(FileDiff("./${file.name}", "", 1, 1, "modified"))
+        assertEmpty(manager.getProcessedDiffs(wire, snapshot))
+        assertNull(manager.getDiffForFile("./${file.name}"))
+        assertEquals(setOf(file.name), snapshot.serverEditedFiles)
+        manager.onTurnStart("next")
+        manager.onFileEdited("next", "./${file.name}")
+        val next = checkNotNull(manager.onTurnEnd("next")).copy(
+            baselineLabel = null, knownFileStates = emptyMap(), vfsChangedFiles = emptySet()
+        )
+        val entry = manager.getProcessedDiffs(listOf(wire.single().copy(file = file.path)), next).single()
+        assertSame(entry, manager.getDiffForFile("./${file.name}"))
+        assertSame(entry, manager.getDiffForFile(file.path))
+        assertNull(manager.getDiffForFile("file.txt"))
+    }
+
+    fun testRejectAfterAcceptCannotRestoreRemovedPendingEntry() {
+        git("init")
+        val file = createFile("accepted.txt", "AI edit")
+        val entry = pending(file.name, "modified")
+        assertTrue(accept(entry))
+        assertNull(manager.getDiffForFile(file.name))
+        assertFalse(reject(entry))
+        assertEquals("AI edit", File(file.path).readText())
+    }
+
+    fun testRefreshTargetsLiteralNameInsteadOfCommandArgument() {
+        val literal = if (File.separatorChar == '\\') " file.txt" else "\"file.txt\""
+        val target = createFile(literal, "old")
+        val other = createFile("file.txt", "old")
+        File(target.path).writeText("updated literal")
+        File(other.path).writeText("different sibling")
+        val service = OpenCodeService(project)
+        try {
+            val refreshed = awaitResult { done ->
+                ApplicationManager.getApplication().executeOnPooledThread {
+                    service.forceVfsRefresh(setOf(literal), directory.path)
+                    ApplicationManager.getApplication().invokeLater { done(true) }
+                }
+            }
+            assertTrue(refreshed)
+            assertEquals("updated literal".length.toLong(), target.length)
+        } finally {
+            Disposer.dispose(service)
+        }
+    }
+
+    fun testRejectRequiresExactPublishedObject() {
+        val file = createFile("identity.txt", "AI edit")
+        val entry = pending(file.name, "modified")
+        assertFalse(reject(entry.copy()))
+        assertSame(entry, manager.getDiffForFile(file.name))
+        assertEquals("AI edit", File(file.path).readText())
+    }
+
+    fun testLateCreationSurvivesAnotherSessionStartingBeforeRefresh() = checkLateCreation(true)
+
+    fun testLateCreationSurvivesAnotherSessionStartingAfterRefresh() = checkLateCreation(false)
+
+    private fun checkLateCreation(startBeforeRefresh: Boolean) {
+        val name = "late.txt"
+        val parent = checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByIoFile(directory))
+        assertTrue(parent.children.isEmpty())
+        manager.onTurnStart("a")
+        manager.onFileEdited("a", name)
+        val snapshot = checkNotNull(manager.onTurnEnd("a")).copy(baselineLabel = null)
+        if (startBeforeRefresh) manager.onTurnStart("b")
+        createFile(name, "AI edit")
+        if (!startBeforeRefresh) manager.onTurnStart("b")
+        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot).single()
+        assertTrue(entry.isNewFile)
+        assertFalse(name in checkNotNull(manager.onTurnEnd("b")).aiCreatedFiles)
+        assertTrue(reject(entry))
+    }
+
+    fun testNewerClaimCannotBorrowAnotherExecutionsCreation() {
+        val name = "overlap.txt"
+        assertTrue(checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByIoFile(directory)).children.isEmpty())
+        manager.onTurnStart("a")
+        manager.onFileEdited("a", name)
+        val older = checkNotNull(manager.onTurnEnd("a"))
+        manager.onTurnStart("b")
+        createFile(name, "other session")
+        manager.onFileEdited("b", name)
+        val newer = checkNotNull(manager.onTurnEnd("b")).copy(baselineLabel = null, knownFileStates = emptyMap())
+        val wire = listOf(FileDiff(name, "", 1, 0, "added"))
+        assertEmpty(manager.getProcessedDiffs(wire, older))
+        val entry = manager.getProcessedDiffs(wire, newer).single()
+        assertFalse(entry.isNewFile)
+        assertFalse(reject(entry))
+        assertEquals("other session", File(directory, name).readText())
+    }
+
+    fun testAmbiguousCreationCannotAuthorizeDeletion() = checkUnattributedCreation(false)
+
+    fun testReleasedClaimCannotDonateDelayedCreationToNextTurn() = checkUnattributedCreation(true)
+
+    private fun checkUnattributedCreation(releaseFirst: Boolean) {
+        val name = "ambiguous.txt"
+        assertTrue(checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByIoFile(directory)).children.isEmpty())
+        manager.onTurnStart("a")
+        manager.onFileEdited("a", name)
+        val first = checkNotNull(manager.onTurnEnd("a"))
+        if (releaseFirst) manager.finishReview(first)
+        manager.onTurnStart("b")
+        if (!releaseFirst) manager.onFileEdited("b", name)
+        createFile(name, "unattributed")
+        if (releaseFirst) manager.onFileEdited("b", name)
+        val second = checkNotNull(manager.onTurnEnd("b")).copy(baselineLabel = null, knownFileStates = emptyMap())
+        val entry = manager.getProcessedDiffs(
+            listOf(FileDiff(name, "", 1, 0, "added")), second, extraAiCreatedFiles = setOf(name)
+        ).single()
+        assertFalse(entry.isNewFile)
+        assertFalse(reject(entry))
+        assertEquals("unattributed", File(directory, name).readText())
+    }
+
+    fun testIdeCreatedFileIsNotRefreshEvidence() {
+        val parent = checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByIoFile(directory))
+        val name = "mine.txt"
+        manager.onTurnStart("s")
+        manager.onFileEdited("s", name)
+        val snapshot = checkNotNull(manager.onTurnEnd("s")).copy(baselineLabel = null)
+        runWriteAction { parent.createChildData(this, name) }
+        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot).single()
+        assertFalse(entry.isNewFile)
+        assertFalse(reject(entry))
+        assertTrue(File(directory, name).exists())
     }
 
     fun testSavedEditBetweenDiskReadAndPublicationVetoesEntry() {
@@ -259,8 +394,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
                 return super.matchesDiskBytes(target, expected)
             }
         }.apply { activeBasePath = directory.path }
-        val entry = DiffEntry(vf.path, FileDiff(vf.path, "", 1, 1, "modified"),
-            resolvedBefore = "original", resolvedAfter = "AI edit")
+        val entry = pending(vf.name, "modified")
         assertEquals(!switchScope, reject(entry))
         assertTrue(protectedOnEdt)
         assertTrue(document.isWritable)
@@ -288,8 +422,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
                 return super.matchesDiskBytes(target, expected)
             }
         }.apply { activeBasePath = directory.path }
-        val entry = DiffEntry(vf.path, FileDiff(vf.path, "", 1, 1, "modified"),
-            resolvedBefore = "original", resolvedAfter = "AI edit")
+        val entry = pending(vf.name, "modified")
         val result = reject(entry)
         assertTrue(rewritten)
         assertEquals("AI edit", File(vf.path).readText())
@@ -328,8 +461,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         val snapshot = checkNotNull(manager.onTurnEnd("s")).copy(baselineLabel = null, knownFileStates = emptyMap())
         runWriteAction { old.delete(this) }
         val replacement = createFile(name, "AI edit")
-        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot,
-            manager.getLiveVfsChangedFiles(), manager.getLiveAiCreatedFiles()).single()
+        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot).single()
         assertFalse(reject(entry))
         assertEquals("AI edit", File(replacement.path).readText())
     }
@@ -342,9 +474,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         manager.onFileEdited("s", name)
         val snapshot = checkNotNull(manager.onTurnEnd("s"))
         val vf = createFile(name, "AI edit")
-        assertTrue(name in manager.getLiveAiCreatedFiles())
-        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot,
-            manager.getLiveVfsChangedFiles(), manager.getLiveAiCreatedFiles()).single()
+        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot).single()
         assertTrue(entry.isNewFile)
         assertTrue(reject(entry))
         assertFalse(vf.isValid)
@@ -366,8 +496,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         runWriteAction { original.delete(this) }
         val replacement = createFile(name, "user replacement")
         if (startNext) manager.onTurnStart("next")
-        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot,
-            manager.getLiveVfsChangedFiles(), manager.getLiveAiCreatedFiles()).single()
+        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot).single()
         assertFalse(reject(entry))
         assertEquals("user replacement", File(replacement.path).readText())
     }
@@ -405,8 +534,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
 
     fun testRejectRefusesOversizedOriginalForDeletion() {
         val path = File(directory, "large.txt")
-        val entry = DiffEntry(path.path, FileDiff(path.path, "", 0, 1, "deleted"),
-            resolvedBefore = "é".repeat(512 * 1024 + 1))
+        val entry = malformedPending(path.name, "deleted", "é".repeat(512 * 1024 + 1))
         assertFalse(reject(entry))
         assertFalse(path.exists())
     }
@@ -414,8 +542,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
     fun testRejectDeletesUnchangedNewFileAndRefreshesVfs() {
         val vf = createFile("created.txt", "AI edit")
         val disk = File(vf.path)
-        val entry = DiffEntry(vf.path, FileDiff(vf.path, "", 1, 0, "added"),
-            resolvedBefore = "", resolvedAfter = "AI edit", isCreatedExplicitly = true)
+        val entry = pending(vf.name, "added")
         assertTrue(reject(entry))
         assertFalse(disk.exists())
         assertFalse(vf.isValid)
@@ -440,8 +567,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
                 return matches
             }
         }.apply { activeBasePath = File(directory, "workspace").path }
-        val entry = DiffEntry(vf.path, FileDiff(vf.path, "", 1, 0, "added"),
-            resolvedBefore = "", resolvedAfter = "AI edit", isCreatedExplicitly = true)
+        val entry = pending("sub/new.txt", "added")
         try {
             val result = reject(entry)
             assertEquals(2, comparisons)
@@ -461,9 +587,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         val time = Files.getLastModifiedTime(path)
         val stamp = vf.modificationStamp
         val status = if (created) "added" else "modified"
-        val entry = DiffEntry(vf.path, FileDiff(vf.path, "", 1, 0, status),
-            resolvedBefore = if (created) "" else "original", resolvedAfter = prefix + "AI edit",
-            isCreatedExplicitly = created)
+        val entry = pending(vf.name, status)
         var rewritten = false
         ApplicationManager.getApplication().addApplicationListener(object : ApplicationListener {
             override fun beforeWriteActionStart(action: Any) {
@@ -485,27 +609,25 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
     fun testRejectRefusesOversizedUtf8Snapshot() {
         val content = "é".repeat(512 * 1024 + 1)
         val vf = createFile("oversized.txt", content)
-        val entry = DiffEntry(vf.path, FileDiff(vf.path, "", 1, 1, "modified"),
-            resolvedBefore = "original", resolvedAfter = content)
+        val entry = malformedPending(vf.name, "modified", "original", content)
         assertFalse(reject(entry))
         assertEquals(content, File(vf.path).readText())
     }
 
     fun testRejectPreservesUnsavedEdit() {
         val file = createFile("unsaved.txt", "AI edit")
+        val entry = pending(file.name, "modified")
         val document = checkNotNull(FileDocumentManager.getInstance().getDocument(file))
         runWriteAction { document.setText("unsaved user edit") }
-        val entry = DiffEntry(file.path, FileDiff(file.path, "", 1, 1, status = "modified"),
-            resolvedBefore = "original", resolvedAfter = "AI edit")
         assertFalse(reject(entry))
         assertEquals("unsaved user edit", document.text)
         assertEquals("AI edit", VfsUtil.loadText(file))
     }
 
     fun testRejectDoesNotDeleteNewFileWithLaterEdits() {
-        val file = createFile("new.txt", "AI edit plus user edit")
-        val entry = DiffEntry(file.path, FileDiff(file.path, "", 1, 0, status = "added"),
-            resolvedBefore = "", resolvedAfter = "AI edit", isCreatedExplicitly = true)
+        val file = createFile("new.txt", "AI edit")
+        val entry = pending(file.name, "added")
+        runWriteAction { VfsUtil.saveText(file, "AI edit plus user edit") }
         assertFalse(reject(entry))
         assertTrue(file.isValid)
         assertEquals("AI edit plus user edit", VfsUtil.loadText(file))
@@ -513,8 +635,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
 
     fun testUnchangedFileCanStillBeRejected() {
         val file = createFile("unchanged.txt", "AI edit")
-        val entry = DiffEntry(file.path, FileDiff(file.path, "", 1, 1, status = "modified"),
-            resolvedBefore = "original", resolvedAfter = "AI edit")
+        val entry = pending(file.name, "modified")
         assertTrue(reject(entry))
         assertEquals("original", VfsUtil.loadText(file))
     }
@@ -540,7 +661,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
 
     fun testRejectRecreatesDeletedEmptyFile() {
         val path = File(directory, "empty.txt").path
-        val entry = DiffEntry(path, FileDiff(path, "", 0, 0, "deleted"), resolvedBefore = "")
+        val entry = pending("empty.txt", "deleted", "")
         assertTrue(reject(entry))
         assertTrue(File(path).isFile)
         assertEquals("", File(path).readText())
@@ -550,15 +671,14 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         val file = createFile("windows.txt", "AI\r\nedit\r\n")
         val document = checkNotNull(FileDocumentManager.getInstance().getDocument(file))
         assertEquals("AI\nedit\n", document.text)
-        val entry = DiffEntry(file.path, FileDiff(file.path, "", 1, 1, "modified"),
-            resolvedBefore = "original\r\n", resolvedAfter = "AI\r\nedit\r\n")
+        val entry = pending(file.name, "modified", "original\r\n")
         assertTrue(reject(entry))
         assertEquals("original\r\n", File(file.path).readText())
     }
 
     fun testRejectRefusesDeletedFileWithUnknownOriginalContent() {
         val path = File(directory, "unknown.txt").path
-        val entry = DiffEntry(path, FileDiff(path, "", 0, 1, "deleted"))
+        val entry = malformedPending("unknown.txt", "deleted", null)
         assertFalse(reject(entry))
         assertFalse(File(path).exists())
     }
@@ -570,10 +690,30 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         return output.trimEnd()
     }
 
-    private fun pending(name: String, status: String): DiffEntry {
-        val snapshot = TurnSnapshot(1, setOf(name), setOf(name), emptySet(), emptySet(), null,
-            capturedBeforeContent = mapOf(name to "original"))
+    private fun pending(name: String, status: String, before: String = "original"): DiffEntry {
+        val created = status == "added"
+        val snapshot = TurnSnapshot(1, setOf(name), setOf(name), if (created) setOf(name) else emptySet(),
+            emptySet(), null, capturedBeforeContent = if (created) emptyMap() else mapOf(name to before))
         return manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 1, status)), snapshot).single()
+    }
+
+    // The normal publisher rejects malformed snapshots. Inject only these impossible states so
+    // the independent Reject guards are exercised rather than short-circuiting on a missing entry.
+    private fun malformedPending(
+        name: String,
+        status: String,
+        before: String?,
+        after: String = "",
+        scope: Int? = manager.reviewScope
+    ): DiffEntry {
+        val entry = DiffEntry(name, FileDiff(name, "", 0, 1, status), resolvedBefore = before,
+            resolvedAfter = after, scopeVersion = scope)
+        val field = SessionManager::class.java.getDeclaredField("pendingDiffs").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val pending = field.get(manager) as MutableMap<String, DiffEntry>
+        pending[name] = entry
+        assertTrue(manager.isPending(entry))
+        return entry
     }
 
     private fun accept(entry: DiffEntry): Boolean = awaitResult { manager.acceptDiff(entry, it) }
@@ -642,8 +782,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
 
     fun testQueuedRejectRefusesScopeSwitchEvenForUnversionedEntry() {
         val file = createFile("queued.txt", "AI edit")
-        val entry = DiffEntry(file.path, FileDiff(file.path, "", 1, 1, "modified"),
-            resolvedBefore = "original", resolvedAfter = "AI edit")
+        val entry = malformedPending(file.name, "modified", "original", "AI edit", scope = null)
         val result = awaitResult { complete ->
             runWriteAction {
                 manager.rejectDiff(entry, complete)
@@ -724,8 +863,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         manager.activeBasePath = root.path
         val parent = File(root, "sub").apply { mkdir() }
         val external = File(directory, "outside").apply { mkdir() }
-        val path = File(parent, "deleted.txt").path
-        val entry = DiffEntry(path, FileDiff(path, "", 0, 1, "deleted"), resolvedBefore = "original")
+        val entry = pending("sub/deleted.txt", "deleted")
         try {
             val result = awaitResult { complete ->
                 runWriteAction {
