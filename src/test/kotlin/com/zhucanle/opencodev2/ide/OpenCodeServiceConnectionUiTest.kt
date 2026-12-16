@@ -12,6 +12,7 @@ import com.intellij.openapi.util.Disposer
 import com.zhucanle.opencodev2.ide.ui.OpenCodeConnectDialog.ConnectionInfo
 import com.zhucanle.opencodev2.ide.web.OpenCodeWebVirtualFile
 import com.zhucanle.opencodev2.ide.web.WebModeSupport
+import com.zhucanle.opencodev2.ide.web.WebEditorState
 
 class DelayedConnectionUiTest : BasePlatformTestCase() {
     fun testTerminalModeQueuesTheLocalTuiWithoutAnEditorAttempt() {
@@ -65,10 +66,12 @@ class DelayedConnectionUiTest : BasePlatformTestCase() {
             val lifecycle = checkNotNull(tab.lifecycle)
             val stale = lifecycle.checkAfterClose()
             lifecycle.editorCreated()
-            stale(false)
+            stale(WebEditorState.FAILED)
+            lifecycle.checkAfterClose()(WebEditorState.LIVE)
             assertEquals("local", tab.getUserData(OpenCodeWebVirtualFile.PASSWORD_KEY))
-            lifecycle.initializationFailed()
-            lifecycle.initializationFailed()
+            val lastGoodPaneClosed = lifecycle.checkAfterClose()
+            lastGoodPaneClosed(WebEditorState.FAILED)
+            lastGoodPaneClosed(WebEditorState.FAILED)
             assertNull(tab.lifecycle)
             assertNull(tab.getUserData(OpenCodeWebVirtualFile.PASSWORD_KEY))
             assertEquals(2, jobs.size)

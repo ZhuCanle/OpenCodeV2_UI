@@ -18,6 +18,7 @@ import com.zhucanle.opencodev2.ide.terminal.TerminalTextWriter
 import com.zhucanle.opencodev2.ide.ui.OpenCodeConnectDialog.ConnectionInfo
 import com.zhucanle.opencodev2.ide.util.ServiceEndpoint
 import com.zhucanle.opencodev2.ide.web.OpenCodeWebVirtualFile
+import com.zhucanle.opencodev2.ide.web.WebEditorState
 import java.io.File
 import java.nio.file.Files
 
@@ -249,7 +250,7 @@ class OpenCodeConnectionRecoveryTest : BasePlatformTestCase() {
                 val uri = java.net.URI(file.targetUrl)
                 web.add(ServiceEndpoint(uri.host, uri.port, file.getUserData(OpenCodeWebVirtualFile.PASSWORD_KEY)))
                 val check = checkNotNull(file.lifecycle).checkAfterClose()
-                close = { check(false) }
+                close = { check(WebEditorState.CLOSED) }
                 complete(true)
             }
         )

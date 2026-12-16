@@ -14,12 +14,23 @@ import java.util.concurrent.TimeUnit
 
 class OpenCodeWebFileEditorProvider : FileEditorProvider, DumbAware {
     companion object {
+        internal fun editorState(project: Project, file: OpenCodeWebVirtualFile): WebEditorState {
+            if (project.isDisposed) return WebEditorState.CLOSED
+            val manager = FileEditorManager.getInstance(project)
+            val editors = manager.getAllEditors(file)
+            return when {
+                editors.any { it is OpenCodeWebFileEditor && it.isValid && it.initialized } -> WebEditorState.LIVE
+                manager.isFileOpen(file) -> WebEditorState.FAILED
+                else -> WebEditorState.CLOSED
+            }
+        }
+
         fun scheduleDisposalCheck(file: OpenCodeWebVirtualFile, project: Project) {
             val lifecycle = file.lifecycle ?: return
             val check = lifecycle.checkAfterClose()
             lifecycle.pending = AppExecutorUtil.getAppScheduledExecutorService().schedule({
                 ApplicationManager.getApplication().invokeLater {
-                    check(!project.isDisposed && FileEditorManager.getInstance(project).isFileOpen(file))
+                    if (file.lifecycle === lifecycle) check(editorState(project, file))
                 }
             }, 5, TimeUnit.SECONDS)
         }
@@ -37,10 +48,7 @@ class OpenCodeWebFileEditorProvider : FileEditorProvider, DumbAware {
             // A move can create a new editor after the original open callback has completed.
             // Wait until the editor manager has finished updating its split panes.
             ApplicationManager.getApplication().invokeLater {
-                if (!project.isDisposed && file.lifecycle != null &&
-                    FileEditorManager.getInstance(project).getAllEditors(file)
-                        .none { it is OpenCodeWebFileEditor && it.initialized && it.isValid }
-                ) {
+                if (file.lifecycle != null && editorState(project, file) == WebEditorState.FAILED) {
                     file.lifecycle?.initializationFailed()
                 }
             }

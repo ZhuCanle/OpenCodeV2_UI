@@ -23,13 +23,13 @@ class WebModeUrlTest {
         val stale = tab.checkAfterClose()
         tab.editorCreated()
         val split = tab.checkAfterClose()
-        stale(false)
-        split(true)
-        split(false)
+        stale(WebEditorState.FAILED)
+        split(WebEditorState.LIVE)
+        split(WebEditorState.CLOSED)
         assertEquals(0, closed)
         val close = tab.checkAfterClose()
-        close(false)
-        close(false)
+        close(WebEditorState.CLOSED)
+        close(WebEditorState.CLOSED)
         assertEquals(1, closed)
     }
 
@@ -39,7 +39,7 @@ class WebModeUrlTest {
         val tab = WebTabLifecycle({ error("Unexpected failure") }) { closed = true }
         val check = tab.checkAfterClose()
         tab.unregister()
-        check(false)
+        check(WebEditorState.CLOSED)
         tab.initializationFailed()
         assertFalse(closed)
     }

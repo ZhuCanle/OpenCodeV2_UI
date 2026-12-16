@@ -6,7 +6,6 @@ import com.intellij.openapi.fileEditor.FileEditorPolicy
 import com.intellij.openapi.fileEditor.FileEditorProvider
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
-import com.intellij.openapi.components.service
 import com.zhucanle.opencodev2.ide.OpenCodeService
 import com.zhucanle.opencodev2.ide.util.ProjectScopedMap
 import com.intellij.openapi.vfs.VirtualFile
@@ -37,7 +36,7 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
 
         // Widgets are owned by the project that created them: several projects share this process,
         // and closing one window must never dispose another window's terminal.
-        private val terminalWidgets = ProjectScopedMap<Project, OpenCodeTerminalVirtualFile, TerminalBackend>()
+        private val terminalWidgets = ProjectScopedMap<Project, OpenCodeTerminalVirtualFile, TerminalHosts>()
         
         // Track pending disposal tasks
         private val disposalTasks = ConcurrentHashMap<OpenCodeTerminalVirtualFile, ScheduledFuture<*>>()
@@ -45,7 +44,7 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
         internal fun registerWidget(file: OpenCodeTerminalVirtualFile, widget: TerminalBackend, project: Project) {
             logger.debug("Registering terminal widget for file: ${file.name}")
             cancelDisposal(file) // Cancel any pending disposal if re-registering
-            terminalWidgets.put(project, file, widget)
+            terminalWidgets.put(project, file, TerminalHosts(widget))
         }
 
         fun hasWidget(project: Project, file: OpenCodeTerminalVirtualFile): Boolean {
@@ -117,7 +116,7 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
 
             // Stop queued writes before disposing the backend.
             if (notifyService && project != null && !project.isDisposed) {
-                runCatching { project.service<OpenCodeService>().onTerminalDisposed(file) }
+                runCatching { project.getServiceIfCreated(OpenCodeService::class.java)?.onTerminalDisposed(file) }
                     .onFailure { logger.warn("Could not reset the OpenCode connection after terminal disposal", it) }
             }
 

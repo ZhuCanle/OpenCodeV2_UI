@@ -19,6 +19,7 @@ import java.awt.BorderLayout
 import java.beans.PropertyChangeListener
 import java.util.Base64
 import javax.swing.JComponent
+import javax.swing.JLabel
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 
@@ -124,6 +125,8 @@ class OpenCodeWebFileEditor(
             b?.let { Disposer.dispose(it) }
             if (e !is Exception && e !is LinkageError) throw e
             b = null
+            mainPanel.removeAll()
+            mainPanel.add(JLabel("Web initialization failed in this pane. Close it and use the working pane."))
             logger.warn("Failed to initialize JBCefBrowser: ${e.javaClass.simpleName}")
         }
         browser = b

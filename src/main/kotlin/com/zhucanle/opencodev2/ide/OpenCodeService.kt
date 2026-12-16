@@ -23,6 +23,8 @@ import com.zhucanle.opencodev2.ide.util.ServiceEndpoint
 import com.zhucanle.opencodev2.ide.util.WorkspacePaths
 import com.zhucanle.opencodev2.ide.web.OpenCodeWebVirtualFile
 import com.zhucanle.opencodev2.ide.web.WebModeSupport
+import com.zhucanle.opencodev2.ide.web.OpenCodeWebFileEditorProvider
+import com.zhucanle.opencodev2.ide.web.WebEditorState
 
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.process.CapturingProcessHandler
@@ -194,7 +196,7 @@ class OpenCodeService internal constructor(
         val tf = terminalVirtualFile
         if (tf != null && FileEditorManager.getInstance(project).openFiles.contains(tf)) return true
         val wf = webVirtualFile
-        if (wf != null && FileEditorManager.getInstance(project).openFiles.contains(wf)) return true
+        if (wf != null && OpenCodeWebFileEditorProvider.editorState(project, wf) == WebEditorState.LIVE) return true
         return false
     }
     
@@ -562,7 +564,9 @@ class OpenCodeService internal constructor(
 
     internal fun abandonTurns() {
         turnTracker.clearAll()
-        sessionManager.abandonActiveTurns()
+        // Shutdown can precede the first session. Never create a service during project disposal.
+        val existing = sessions ?: project.getServiceIfCreated(SessionManager::class.java)
+        existing?.abandonActiveTurns()
     }
 
     private fun releaseResources() {

@@ -1,19 +1,58 @@
 package com.zhucanle.opencodev2.ide.terminal
 
 import com.intellij.codeHighlighting.BackgroundEditorHighlighter
-import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.Disposable
 import com.intellij.openapi.fileEditor.FileEditor
 import com.intellij.openapi.fileEditor.FileEditorLocation
 import com.intellij.openapi.fileEditor.FileEditorState
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
+
+import java.awt.BorderLayout
 import java.beans.PropertyChangeListener
 import java.beans.PropertyChangeSupport
 import java.util.concurrent.atomic.AtomicBoolean
-import javax.swing.JLabel
-import javax.swing.SwingConstants
+import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JLabel
+import javax.swing.JPanel
+import javax.swing.SwingConstants
+
+/** One Swing terminal can only have one parent. The last active surviving pane takes it back. */
+internal class TerminalHosts(private val backend: TerminalBackend) : Disposable {
+    private val panes = linkedSetOf<OpenCodeTerminalFileEditor>()
+    private var active: OpenCodeTerminalFileEditor? = null
+
+    fun attach(pane: OpenCodeTerminalFileEditor) {
+        panes.add(pane)
+        if (active == null) activate(pane) else pane.showSwitch()
+    }
+
+    fun activate(pane: OpenCodeTerminalFileEditor) {
+        if (active === pane || !panes.remove(pane)) return
+        panes.add(pane)
+        active?.showSwitch()
+        active = pane
+        pane.showTerminal(backend)
+    }
+
+    fun detach(pane: OpenCodeTerminalFileEditor) {
+        if (!panes.remove(pane)) return
+        pane.disconnect()
+        if (active === pane) {
+            active = null
+            panes.lastOrNull()?.let(::activate)
+        }
+    }
+
+    override fun dispose() {
+        panes.forEach { it.disconnect() }
+        panes.clear()
+        active = null
+        backend.dispose()
+    }
+}
 
 /**
  * FileEditor implementation that wraps a terminal widget for display in the editor area.
@@ -21,25 +60,53 @@ import javax.swing.JComponent
 class OpenCodeTerminalFileEditor internal constructor(
     private val project: Project,
     private val virtualFile: OpenCodeTerminalVirtualFile,
-    private val terminalWidget: TerminalBackend?
+    private var hosts: TerminalHosts?
 ) : UserDataHolderBase(), FileEditor {
 
-    private val logger = Logger.getInstance(OpenCodeTerminalFileEditor::class.java)
     private val propertyChangeSupport = PropertyChangeSupport(this)
     private val isDisposed = AtomicBoolean(false)
-    
-    // Placeholder component for when widget is null (e.g. IDE restore)
-    private val placeholderComponent by lazy {
-        JLabel("OpenCode Terminal disconnected. Please close and reopen.", SwingConstants.CENTER)
+    private val panel = JPanel(BorderLayout())
+    private var focusTarget: JComponent? = null
+    private val switch = JButton("Terminal active in another pane — show it here").apply {
+        addActionListener {
+            selectNotify()
+            focusTarget?.requestFocusInWindow()
+        }
     }
 
     init {
-        logger.debug("Created OpenCode terminal editor for: ${virtualFile.name} (widget=${if(terminalWidget!=null) "present" else "null"})")
+        hosts?.attach(this) ?: disconnect()
     }
 
-    override fun getComponent(): JComponent = terminalWidget?.component ?: placeholderComponent
+    override fun getComponent(): JComponent = panel
 
-    override fun getPreferredFocusedComponent(): JComponent? = terminalWidget?.preferredFocusableComponent
+    override fun getPreferredFocusedComponent(): JComponent? = focusTarget
+
+    override fun selectNotify() {
+        hosts?.activate(this)
+    }
+
+    internal fun showTerminal(backend: TerminalBackend) {
+        display(backend.component, backend.preferredFocusableComponent, backend is ReworkedTerminal)
+    }
+
+    internal fun showSwitch() = display(switch, switch)
+
+    internal fun disconnect() {
+        hosts = null
+        display(JLabel("OpenCode Terminal disconnected. Please close and reopen.", SwingConstants.CENTER), null)
+    }
+
+    private fun display(content: JComponent, focus: JComponent?, experimental: Boolean = false) {
+        panel.removeAll()
+        if (experimental) {
+            panel.add(JLabel("Experimental Reworked terminal: OpenCode file links are unavailable."), BorderLayout.NORTH)
+        }
+        panel.add(content, BorderLayout.CENTER)
+        focusTarget = focus
+        panel.revalidate()
+        panel.repaint()
+    }
 
     override fun getName(): String = "OpenCode Terminal"
 
@@ -63,18 +130,9 @@ class OpenCodeTerminalFileEditor internal constructor(
 
     override fun dispose() {
         if (isDisposed.compareAndSet(false, true)) {
-            logger.debug("Disposing OpenCode terminal editor for: ${virtualFile.name}")
-            try {
-                // Do NOT dispose the terminal widget here.
-                // When moving a tab (splitting or detaching), the editor is disposed and recreated.
-                // Disposing the widget here would kill the terminal session during a move.
-                // The widget lifecycle is managed by OpenCodeTerminalEditorListener and OpenCodeTerminalFileEditorProvider.
-                
-                for (listener in propertyChangeSupport.propertyChangeListeners) {
-                    propertyChangeSupport.removePropertyChangeListener(listener)
-                }
-            } catch (e: Exception) {
-                logger.warn("Error disposing terminal editor resources", e)
+            hosts?.detach(this)
+            for (listener in propertyChangeSupport.propertyChangeListeners) {
+                propertyChangeSupport.removePropertyChangeListener(listener)
             }
         }
     }

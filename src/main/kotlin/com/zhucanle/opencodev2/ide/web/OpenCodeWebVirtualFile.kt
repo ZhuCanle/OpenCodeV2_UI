@@ -40,6 +40,8 @@ class OpenCodeWebVirtualFile(
     }
 }
 
+internal enum class WebEditorState { LIVE, FAILED, CLOSED }
+
 /** File-owned, EDT confined. Cancelling the timer cannot retract an already queued EDT action. */
 internal class WebTabLifecycle(onFailure: () -> Unit, onClose: () -> Unit) {
     private var failure: (() -> Unit)? = onFailure
@@ -65,16 +67,19 @@ internal class WebTabLifecycle(onFailure: () -> Unit, onClose: () -> Unit) {
         action?.invoke()
     }
 
-    fun checkAfterClose(): (Boolean) -> Unit {
+    fun checkAfterClose(): (WebEditorState) -> Unit {
         editorCreated()
         val expected = generation
-        return { open ->
+        return { state ->
             if (expected == generation) {
-                editorCreated()
-                if (!open) {
-                    val close = callback
-                    unregister()
-                    close?.invoke()
+                when (state) {
+                    WebEditorState.LIVE -> editorCreated()
+                    WebEditorState.FAILED -> initializationFailed()
+                    WebEditorState.CLOSED -> {
+                        val close = callback
+                        unregister()
+                        close?.invoke()
+                    }
                 }
             }
         }
