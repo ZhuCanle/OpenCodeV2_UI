@@ -41,16 +41,15 @@ class TurnTrackerTest {
     private lateinit var scheduler: FakeScheduler
     private lateinit var tracker: TurnTracker
     private val fired = mutableListOf<Pair<String, TurnSnapshot>>()
-    private var now = 10_000L
+    private val reserved = mutableListOf<Set<String>>()
 
     @Before
     fun setUp() {
         scheduler = FakeScheduler()
         tracker = TurnTracker(
             onDiffReady = { sessionId, snapshot -> fired += sessionId to snapshot },
-            debounceMs = { 1_500L },
+            onLateFiles = { reserved += it.serverEditedFiles },
             barrierTimeoutMs = 2_000L,
-            clock = { now },
             scheduler = scheduler.scheduler
         )
     }
@@ -73,23 +72,52 @@ class TurnTrackerTest {
         tracker.onExecutionEnded("s", snapshot(2))
         tracker.onMessageId("s", "assistant")
         timeout()
+        scheduler.runPending()
         assertEquals(listOf(2), fired.map { it.second.turnNumber })
     }
 
     @Test
-    fun duplicateEndCannotFireAgainAfterDebounce() {
+    fun duplicateEndCannotFireAgainAfterPublication() {
         tracker.onExecutionStarted("s")
         tracker.onMessageId("s", "assistant")
         tracker.onExecutionEnded("s", snapshot(1))
-        now += 3000
+        scheduler.runPending()
         tracker.onExecutionEnded("s", snapshot(1))
+        scheduler.runPending()
         assertEquals(1, fired.size)
+    }
+
+    @Test
+    fun mergesStepsOnBothSidesOfEndIntoOneReview() {
+        tracker.onExecutionStarted("s")
+        tracker.onMessageId("s", "first", setOf("a.kt"))
+        tracker.onExecutionEnded("s", snapshot(1))
+        tracker.onMessageId("s", "second", setOf("b.kt"))
+        tracker.onMessageId("s", "third", setOf("b.kt", "c.kt"))
+        assertEquals(listOf(setOf("b.kt"), setOf("c.kt")), reserved)
+        assertTrue(fired.isEmpty())
+        scheduler.runPending()
+        tracker.onMessageId("s", "third", setOf("c.kt"))
+        scheduler.runPending()
+        assertEquals(setOf("a.kt", "b.kt", "c.kt"), fired.single().second.serverEditedFiles)
+    }
+
+    @Test
+    fun restartDropsBufferedMultiStepReview() {
+        tracker.onExecutionStarted("s")
+        tracker.onMessageId("s", "first", setOf("a.kt"))
+        tracker.onExecutionEnded("s", snapshot(1))
+        tracker.onMessageId("s", "second", setOf("b.kt"))
+        tracker.onExecutionStarted("s")
+        scheduler.runPending()
+        assertTrue(fired.isEmpty())
     }
 
     @Test
     fun lateStepFilesAreIncludedBeforeTheDiffCallback() {
         tracker.onExecutionEnded("s1", snapshot(1).copy(serverEditedFiles = setOf("early.kt")))
         tracker.onMessageId("s1", "msg_1", setOf("a.kt", "b.kt"))
+        scheduler.runPending()
         assertEquals(setOf("early.kt", "a.kt", "b.kt"), fired.single().second.serverEditedFiles)
     }
 
@@ -99,7 +127,7 @@ class TurnTrackerTest {
         assertTrue(fired.isEmpty())
 
         tracker.onMessageId("s1", "msg_1")
-
+        scheduler.runPending()
         assertEquals(1, fired.size)
         assertEquals("s1", fired.single().first)
         assertEquals(1, fired.single().second.turnNumber)
@@ -111,7 +139,7 @@ class TurnTrackerTest {
         assertTrue(fired.isEmpty())
 
         tracker.onExecutionEnded("s1", snapshot(1))
-
+        scheduler.runPending()
         assertEquals(1, fired.size)
     }
 
@@ -141,7 +169,7 @@ class TurnTrackerTest {
         tracker.onExecutionEnded("s1", snapshot(1))
         tracker.onMessageId("s1", "msg_1")
         tracker.onMessageId("s1", "msg_2")
-
+        scheduler.runPending()
         assertEquals(1, fired.size)
     }
 
@@ -172,28 +200,26 @@ class TurnTrackerTest {
         tracker.onExecutionEnded("s2", snapshot(2))
 
         tracker.onMessageId("s2", "msg_2")
-
-        assertEquals(listOf("s2" to 2), fired.map { it.first to it.second.turnNumber })
         assertTrue(tracker.isWaiting("s1"))
+        tracker.clear("s1")
+        scheduler.runPending()
+        assertEquals(listOf("s2" to 2), fired.map { it.first to it.second.turnNumber })
     }
 
     @Test
-    fun debouncesASecondTriggerInsideTheWindow() {
+    fun duplicateEventsDoNotExtendTheWindowOrBlockTheNextExecution() {
         tracker.onExecutionEnded("s1", snapshot(1))
         tracker.onMessageId("s1", "msg_1")
-        assertEquals(1, fired.size)
-
-        // Same turn, fired again within the debounce window: ignored.
-        now += 100
         tracker.onExecutionEnded("s1", snapshot(1))
         tracker.onMessageId("s1", "msg_1b")
+        assertEquals(1, scheduler.pending)
+        scheduler.runPending()
         assertEquals(1, fired.size)
 
-        // Outside the window a new turn fires normally.
-        now += 2_000
         tracker.onExecutionStarted("s1")
         tracker.onExecutionEnded("s1", snapshot(2))
         tracker.onMessageId("s1", "msg_2")
+        scheduler.runPending()
         assertEquals(2, fired.size)
     }
 

@@ -125,7 +125,6 @@ class OpenCodeService(private val project: Project) : Disposable {
         /** Readiness poll for the v2 background service: 10 short tries against `/api/info`. */
         private const val READINESS_ATTEMPTS = 10
         private const val READINESS_DELAY_MS = 300L
-        internal var DEBOUNCE_MS = 1500L
 
 
         /** Title/content of the notification shown when a turn ends. */
@@ -330,12 +329,12 @@ class OpenCodeService(private val project: Project) : Disposable {
     // ==================== Event Handling & Barrier ====================
 
     /**
-     * Turn bookkeeping: waits for the assistant message id of a finished turn, then triggers the
+     * Turn bookkeeping: collects delayed step files for a finished turn, then triggers the
      * diff pipeline. Keyed by session id, so two sessions in one project never mix.
      */
     private val turnTracker = TurnTracker(
         onDiffReady = { sessionId, snapshot -> fetchAndShowDiffs(sessionId, snapshot) },
-        debounceMs = { DEBOUNCE_MS },
+        onLateFiles = { sessionManager.reserveStepFiles(it) },
         barrierTimeoutMs = BARRIER_TIMEOUT_MS
     )
 
@@ -394,7 +393,7 @@ class OpenCodeService(private val project: Project) : Disposable {
                 // claims through the barrier before onMessageId can start the diff pipeline.
                 val files = event.files.filter { sessionManager.isOwnedChange(it) }
                     .map { PathUtil.relativizeToProject(currentBasePath(), it) }.toSet()
-                event.assistantMessageID?.let { turnTracker.onMessageId(sessionId, it, files) }
+                turnTracker.onMessageId(sessionId, event.assistantMessageID, files)
             }
             else -> {}
         }
@@ -440,8 +439,7 @@ class OpenCodeService(private val project: Project) : Disposable {
 
     /**
      * Ends the turn of [sessionId]: captures the snapshot, notifies the user with the outcome, and
-     * arms the barrier so the diff pipeline runs as soon as the turn's message id (or the barrier
-     * timeout) is available.
+     * arms the bounded collection window for late step files.
      *
      * @param outcome `succeeded`, `failed` or `interrupted`
      * @param errorMessage provider error carried by `session.execution.failed`, when present

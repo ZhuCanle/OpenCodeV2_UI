@@ -1,6 +1,8 @@
 package com.zhucanle.opencodev2.ide
 
 import com.intellij.history.Label
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
@@ -192,12 +194,47 @@ class OpenCodeServiceSessionScopeTest : BasePlatformTestCase() {
                 reopened = entries
             }
         }
-        ReviewPendingAction().review(manager, viewer)
+        val scan = ReviewPendingAction().review(manager, viewer)
+        assertEmpty("Reopening must not scan and display synchronously on the EDT", reopened)
+        scan.get(5, TimeUnit.SECONDS)
+        PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
         assertEquals(100, reopened.size)
         assertSame(replacement, reopened.single { it.file == replaced.file })
         manager.clear()
         assertEmpty(batch.remaining(manager))
         assertEmpty(batch.requests(project))
+    }
+
+    fun testReopenScansOffEdtAndDropsReplacedEntriesAndSupersededRequests() = withManager { manager ->
+        manager.onTurnStart("s")
+        manager.onFileEdited("s", "shared.kt")
+        manager.onFileEdited("s", "other.kt")
+        val snapshot = checkNotNull(manager.onTurnEnd("s"))
+        val original = manager.getProcessedDiffs(emptyList(), snapshot.copy(
+            capturedBeforeContent = mapOf("shared.kt" to "old", "other.kt" to "before")
+        ))
+        val shown = mutableListOf<List<DiffEntry>>()
+        val viewer = object : DiffViewerService(project) {
+            override fun showMultiFileDiff(entries: List<DiffEntry>, initialIndex: Int?) {
+                assertTrue(ApplicationManager.getApplication().isDispatchThread)
+                shown.add(entries)
+            }
+        }
+        fun scan() = viewer.reopen(manager) {
+            assertFalse(ApplicationManager.getApplication().isDispatchThread)
+            manager.getAllDiffEntries()
+        }.get(5, TimeUnit.SECONDS)
+        scan()
+        scan()
+        manager.getProcessedDiffs(emptyList(), snapshot.copy(
+            serverEditedFiles = setOf("shared.kt"), capturedBeforeContent = mapOf("shared.kt" to "updated")
+        ))
+        PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+        assertSame(original.single { it.file == "other.kt" }, shown.single().single())
+        scan()
+        manager.clear()
+        PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+        assertEquals(1, shown.size)
     }
 
     fun testTurnStartOfAnotherProjectIsIgnored() {

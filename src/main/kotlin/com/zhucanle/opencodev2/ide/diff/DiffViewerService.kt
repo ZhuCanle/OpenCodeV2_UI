@@ -14,7 +14,10 @@ import com.intellij.openapi.components.service
 import com.zhucanle.opencodev2.ide.session.SessionManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.util.concurrency.AppExecutorUtil
 import java.lang.ref.WeakReference
+import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Service for showing diffs using JetBrains native DiffManager.
@@ -25,6 +28,23 @@ open class DiffViewerService(private val project: Project) : Disposable {
     private val logger = Logger.getInstance(DiffViewerService::class.java)
     private var lastOpenedDiffFile: WeakReference<VirtualFile>? = null
     private var activeBatch: WeakReference<DiffReviewBatch>? = null
+    private val reviewGeneration = AtomicLong()
+
+    /** Path ownership can canonicalize external roots. Only identity checks belong on the EDT. */
+    internal fun reopen(manager: SessionManager, load: () -> List<DiffEntry>): Future<*> {
+        val generation = reviewGeneration.incrementAndGet()
+        val scope = manager.reviewScope
+        fun current() = !project.isDisposed && generation == reviewGeneration.get() && manager.isCurrentScope(scope)
+        return AppExecutorUtil.getAppExecutorService().submit {
+            if (!current()) return@submit
+            val entries = load()
+            ApplicationManager.getApplication().invokeLater {
+                if (!current()) return@invokeLater
+                val pending = entries.filter(manager::isPending)
+                if (pending.isNotEmpty()) showMultiFileDiff(pending)
+            }
+        }
+    }
 
     /**
      * Show diffs for multiple entries in a chain.
@@ -45,6 +65,7 @@ open class DiffViewerService(private val project: Project) : Disposable {
     }
 
     private fun showBatch(batch: DiffReviewBatch, index: Int) {
+        reviewGeneration.incrementAndGet()
         closeLastOpenedDiff()
         val requests = batch.requests(project)
         if (requests.isEmpty()) {
@@ -85,6 +106,7 @@ open class DiffViewerService(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
+        reviewGeneration.incrementAndGet()
         activeBatch = null
         closeLastOpenedDiff()
     }

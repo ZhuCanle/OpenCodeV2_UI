@@ -19,8 +19,6 @@ class ReviewPendingAction : DumbAwareAction() {
         review(project.service(), project.service())
     }
 
-    internal fun review(manager: SessionManager, viewer: DiffViewerService) {
-        val current = manager.getAllDiffEntries().filter { manager.isPending(it) }
-        if (current.isNotEmpty()) viewer.showMultiFileDiff(current)
-    }
+    internal fun review(manager: SessionManager, viewer: DiffViewerService) =
+        viewer.reopen(manager, manager::getAllDiffEntries)
 }

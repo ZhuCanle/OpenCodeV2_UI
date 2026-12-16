@@ -971,6 +971,8 @@ open class SessionManager(private val project: Project) : Disposable {
 
     internal fun hasPendingDiffs() = pendingDiffs.isNotEmpty()
 
+    internal val reviewScope: Int get() = scopeVersion.get()
+
     internal fun isPending(entry: DiffEntry) =
         isCurrentScope(entry.scopeVersion) && pendingDiffs[entry.file] === entry
 

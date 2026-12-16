@@ -34,13 +34,9 @@ class OpenCodeLogicTest {
     private lateinit var server: FakeOpenCodeServer
     private lateinit var runner: TestRunner
     private var turnCount = 0
-    /** Global debounce value captured in [setUp] and restored in [tearDown]. */
-    private var originalDebounceMs = 0L
 
     @Before
     fun setUp() {
-        originalDebounceMs = OpenCodeService.DEBOUNCE_MS
-        OpenCodeService.DEBOUNCE_MS = 0L
         projectDir = Files.createTempDirectory("opencode-logic").toFile()
         server = FakeOpenCodeServer(0)
         server.start()
@@ -50,7 +46,6 @@ class OpenCodeLogicTest {
 
     @After
     fun tearDown() {
-        OpenCodeService.DEBOUNCE_MS = originalDebounceMs
         server.stop()
         projectDir.deleteRecursively()
     }
@@ -328,7 +323,7 @@ class TestRunner(basePath: File, serverPort: Int) {
         mockDiffViewer.shownDiffs.clear()
     }
 
-    fun awaitDiffs(count: Int, timeoutMs: Long = 3000) {
+    fun awaitDiffs(count: Int, timeoutMs: Long = 5000) {
         val start = System.currentTimeMillis()
         while (System.currentTimeMillis() - start < timeoutMs) {
             if (mockDiffViewer.shownDiffs.size >= count) return
@@ -337,7 +332,7 @@ class TestRunner(basePath: File, serverPort: Int) {
         throw AssertionError("Timeout waiting for $count diff batch(es), got ${mockDiffViewer.shownDiffs.size}")
     }
 
-    fun awaitNoDiffs(windowMs: Long = 1000) {
+    fun awaitNoDiffs(windowMs: Long = 3000) {
         Thread.sleep(windowMs)
         if (mockDiffViewer.shownDiffs.isNotEmpty()) {
             throw AssertionError("Expected no diffs, got ${mockDiffViewer.shownDiffs.map { batch -> batch.map { it.file } }}")
