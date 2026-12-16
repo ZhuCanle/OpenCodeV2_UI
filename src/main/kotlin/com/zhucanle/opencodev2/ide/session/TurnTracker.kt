@@ -10,8 +10,8 @@ import java.util.concurrent.TimeUnit
 /**
  * Arms and fires the diff pipeline of a turn.
  *
- * A turn ends with `session.execution.succeeded|failed|interrupted`, but the assistant message id
- * that the diff route needs arrives later, in `session.step.ended`. The tracker waits for both —
+ * A turn ends with `session.execution.succeeded|failed|interrupted`, but a step with file claims
+ * may arrive later. The assistant id is only a barrier signal. The tracker waits for both —
  * bounded by [barrierTimeoutMs] — and then hands the turn snapshot to [onDiffReady] at most once
  * per [debounceMs]. State is keyed by session id, so concurrent sessions never mix.
  *
@@ -43,27 +43,49 @@ internal class TurnTracker(
         @Volatile var idleWaiting: Boolean = false
         @Volatile var barrierTask: Cancellable? = null
         @Volatile var lastTriggerAt: Long = 0
+        var userMessageId: String? = null
+        var finished = false
     }
 
     private val logger = Logger.getInstance(TurnTracker::class.java)
     private val states = ConcurrentHashMap<String, State>()
+    private val queuedUsers = linkedSetOf<Pair<String, String>>()
+
+    @Synchronized
+    fun onUserQueued(sessionId: String, id: String) {
+        queuedUsers.add(sessionId to id)
+        if (queuedUsers.size > 1024) queuedUsers.remove(queuedUsers.first())
+    }
+
+    @Synchronized
+    fun onDelivered(sessionId: String, id: String) {
+        if (!queuedUsers.remove(sessionId to id)) return
+        val state = states[sessionId] ?: return
+        if (!state.finished && state.userMessageId == null) state.userMessageId = id
+    }
 
     /** A new execution started: forget the previous turn of that session. */
+    @Synchronized
     fun onExecutionStarted(sessionId: String) {
-        states.remove(sessionId)?.barrierTask?.cancel()
+        states.put(sessionId, State())?.barrierTask?.cancel()
     }
 
     /** The execution ended: remember its snapshot and try to fire the diff pipeline. */
+    @Synchronized
     fun onExecutionEnded(sessionId: String, snapshot: TurnSnapshot?) {
+        if (snapshot == null) return
         val state = stateOf(sessionId)
+        if (state.finished || state.idleWaiting) return
         state.snapshot = snapshot
         state.idleWaiting = true
         attempt(sessionId, state)
     }
 
     /** `session.step.ended` reported the assistant message id of the current turn. */
+    @Synchronized
     fun onMessageId(sessionId: String, messageId: String, files: Set<String> = emptySet()) {
         val state = stateOf(sessionId)
+        if (state.finished) return
         state.editedFiles.addAll(files)
         if (state.messageId != null) return
         state.messageId = messageId
@@ -71,12 +93,16 @@ internal class TurnTracker(
     }
 
     /** Forgets one session (its execution was restarted or the connection was dropped). */
+    @Synchronized
     fun clear(sessionId: String) {
+        queuedUsers.removeAll { it.first == sessionId }
         states.remove(sessionId)?.barrierTask?.cancel()
     }
 
     /** Forgets every session, cancelling pending timeouts. */
+    @Synchronized
     fun clearAll() {
+        queuedUsers.clear()
         states.values.forEach { it.barrierTask?.cancel() }
         states.clear()
     }
@@ -102,8 +128,9 @@ internal class TurnTracker(
     private fun scheduleTimeout(sessionId: String, state: State) {
         if (state.barrierTask != null) return
         state.barrierTask = scheduler(barrierTimeoutMs) {
-            state.barrierTask = null
-            if (state.idleWaiting) {
+            synchronized(this) {
+                if (states[sessionId] !== state || !state.idleWaiting) return@synchronized
+                state.barrierTask = null
                 state.idleWaiting = false
                 logger.warn("[Session $sessionId] No message id after ${barrierTimeoutMs}ms; firing the diff pipeline anyway")
                 fire(sessionId, state)
@@ -124,7 +151,14 @@ internal class TurnTracker(
         }
         state.lastTriggerAt = now
         logger.info("[Turn #${snapshot.turnNumber}] Firing the diff pipeline (session $sessionId)")
-        onDiffReady(sessionId, snapshot.copy(serverEditedFiles = snapshot.serverEditedFiles + state.editedFiles))
+        state.finished = true
+        state.snapshot = null
+        val ready = snapshot.copy(
+            serverEditedFiles = snapshot.serverEditedFiles + state.editedFiles,
+            userMessageId = state.userMessageId?.takeUnless { it == state.messageId }
+        )
+        state.editedFiles.clear()
+        onDiffReady(sessionId, ready)
     }
 
     private object AppScheduler : (Long, () -> Unit) -> Cancellable {

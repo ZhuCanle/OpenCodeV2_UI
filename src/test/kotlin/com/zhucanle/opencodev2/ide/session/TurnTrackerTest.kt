@@ -28,6 +28,7 @@ class TurnTrackerTest {
         }
 
         val pending: Int get() = tasks.count { !it.cancelled }
+        fun runningTimeout() = tasks.single().action
 
         /** Runs every task that was not cancelled, like the real scheduled executor would. */
         fun runPending() {
@@ -62,6 +63,28 @@ class TurnTrackerTest {
         userEditedFiles = emptySet(),
         baselineLabel = null
     )
+
+    @Test
+    fun cancelledButAlreadyRunningTimeoutCannotFireForPreviousExecution() {
+        tracker.onExecutionStarted("s")
+        tracker.onExecutionEnded("s", snapshot(1))
+        val timeout = scheduler.runningTimeout()
+        tracker.onExecutionStarted("s")
+        tracker.onExecutionEnded("s", snapshot(2))
+        tracker.onMessageId("s", "assistant")
+        timeout()
+        assertEquals(listOf(2), fired.map { it.second.turnNumber })
+    }
+
+    @Test
+    fun duplicateEndCannotFireAgainAfterDebounce() {
+        tracker.onExecutionStarted("s")
+        tracker.onMessageId("s", "assistant")
+        tracker.onExecutionEnded("s", snapshot(1))
+        now += 3000
+        tracker.onExecutionEnded("s", snapshot(1))
+        assertEquals(1, fired.size)
+    }
 
     @Test
     fun lateStepFilesAreIncludedBeforeTheDiffCallback() {

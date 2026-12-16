@@ -40,6 +40,12 @@ data class SessionExecutionStartedEvent(
     override val type: String = "session.execution.started"
 ) : OpenCodeEvent()
 
+data class SessionInboxEvent(
+    val sessionID: String,
+    val inboxID: String,
+    override val type: String
+) : OpenCodeEvent()
+
 /**
  * v2 turn end (`session.execution.succeeded|failed|interrupted`).
  *
@@ -93,6 +99,13 @@ class OpenCodeEventDeserializer : JsonDeserializer<OpenCodeEvent> {
         // A frame missing its session id is dropped (UnknownEvent) so turn state is never keyed
         // under "".
         return when (eventType) {
+            "session.inbox.enqueued", "session.inbox.delivered" -> {
+                val session = data.nonBlank("sessionID") ?: return UnknownEvent(eventType)
+                val id = data.nonBlank("inboxID") ?: return UnknownEvent(eventType)
+                if (!id.startsWith("msg_") || (eventType == "session.inbox.enqueued" &&
+                        data.nestedString("item", "type") != "user")) return UnknownEvent(eventType)
+                SessionInboxEvent(session, id, eventType)
+            }
             "session.created" -> data.nonBlank("sessionID")
                 ?.let { SessionCreatedEvent(sessionID = it) }
                 ?: UnknownEvent(eventType)

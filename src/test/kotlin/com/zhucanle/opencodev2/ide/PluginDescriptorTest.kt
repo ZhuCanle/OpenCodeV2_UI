@@ -37,6 +37,15 @@ class PluginDescriptorTest {
     }
 
     @Test
+    fun reviewPendingIsAvailableFromTools() {
+        val actions = parse("plugin.xml").getElementsByTagName("action")
+        val review = (0 until actions.length).map { actions.item(it) as org.w3c.dom.Element }
+            .singleOrNull { it.getAttribute("class").endsWith(".diff.ReviewPendingAction") }
+        assertTrue(review?.getElementsByTagName("add-to-group")?.item(0)
+            ?.attributes?.getNamedItem("group-id")?.nodeValue == "ToolsMenu")
+    }
+
+    @Test
     fun noFileEditorProviderIsContributedTwice() {
         val contributions = buildList {
             addAll(providers("plugin.xml"))

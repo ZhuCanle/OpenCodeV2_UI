@@ -364,6 +364,13 @@ class OpenCodeService(private val project: Project) : Disposable {
         when (event) {
             // `session.created` is location-scoped, so receiving it proves the session is ours.
             is SessionCreatedEvent -> ownedSessions.add(event.sessionID)
+            is SessionInboxEvent -> {
+                if (event.type == "session.inbox.enqueued") {
+                    turnTracker.onUserQueued(event.sessionID, event.inboxID)
+                } else {
+                    turnTracker.onDelivered(event.sessionID, event.inboxID)
+                }
+            }
             // v2 turn start (`session.execution.started`): the real "busy" signal on the v2 wire.
             is SessionExecutionStartedEvent -> {
                 val sessionId = event.sessionID
@@ -460,11 +467,11 @@ class OpenCodeService(private val project: Project) : Disposable {
     }
 
     /** Refreshes the VFS for [files] so late external edits (and deletions) become visible. */
-    private fun forceVfsRefresh(files: List<String>) {
+    private fun forceVfsRefresh(files: Set<String>, basePath: String) {
         if (files.isEmpty()) return
         try {
             val ioFiles = files.mapNotNull { relativePath ->
-                PathUtil.resolveToSystemIndependentPath(currentBasePath(), relativePath)?.let { absolutePath ->
+                PathUtil.resolveToSystemIndependentPath(basePath, relativePath)?.let { absolutePath ->
                     val ioFile = java.io.File(absolutePath)
                     // A deleted file is not refreshable; refresh its parent so the deletion is seen.
                     if (!ioFile.exists()) ioFile.parentFile else ioFile
@@ -489,18 +496,16 @@ class OpenCodeService(private val project: Project) : Disposable {
     private fun fetchAndShowDiffs(sessionId: String, snapshot: TurnSnapshot) {
         val client = apiClient ?: return
         val path = currentBasePath() ?: return
+        sessionManager.reserveStepFiles(snapshot)
 
         AppExecutorUtil.getAppExecutorService().submit {
             try {
-                // The v2 diff route. `from` is omitted on purpose: it only accepts a *user* message
-                // id, and omitting it defaults to the newest user turn.
-                logger.info("[OpenCode] Turn #${snapshot.turnNumber} Fetching diffs for session $sessionId (newest user turn)")
-                val diffs = client.getSessionDiff(sessionId, path)
-                logger.info("[OpenCode] Turn #${snapshot.turnNumber} Server returned ${diffs.size} diffs: ${diffs.map { "${it.file}(+${it.additions}/-${it.deletions})" }}")
-
-                // 1. Refresh the VFS for server files and known files BEFORE processing: this
-                //    catches deletions the server missed but the AI touched in an earlier turn.
-                forceVfsRefresh((diffs.map { it.file } + sessionManager.getKnownFilePaths()).distinct())
+                if (!sessionManager.isCurrentTurn(snapshot)) return@submit
+                val diffs = client.getSessionDiff(sessionId, path, snapshot.userMessageId)
+                if (!sessionManager.isCurrentTurn(snapshot)) return@submit
+                val candidates = sessionManager.currentCandidates(snapshot)
+                if (candidates.isEmpty()) return@submit
+                forceVfsRefresh(candidates, path)
 
                 // Capture any late VFS events triggered by the refresh.
                 val lateVfsEvents = sessionManager.getLiveVfsChangedFiles()
@@ -513,11 +518,14 @@ class OpenCodeService(private val project: Project) : Disposable {
                     return@submit
                 }
 
-                sessionManager.updateKnownState(entries.map { it.file }, snapshot.scopeVersion, snapshot.turnVersion)
+                sessionManager.updateKnownState(entries.map { it.file }, snapshot = snapshot)
                 invokeLater {
                     if (project.isDisposed || !sessionManager.isCurrentTurn(snapshot)) return@invokeLater
-                    logger.info("[OpenCode] Turn #${snapshot.turnNumber} Showing ${entries.size} diffs")
-                    diffViewerService.showMultiFileDiff(entries)
+                    val current = entries.filter {
+                        sessionManager.isCurrentCandidate(snapshot, it.file) &&
+                            sessionManager.getDiffForFile(it.file) === it
+                    }
+                    if (current.isNotEmpty()) diffViewerService.showMultiFileDiff(current)
                 }
             } catch (e: Exception) {
                 logger.error("[OpenCode] Turn #${snapshot.turnNumber} Diff fetch error", e)

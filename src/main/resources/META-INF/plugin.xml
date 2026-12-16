@@ -32,6 +32,11 @@
   <depends optional="true" config-file="opencode-web-support.xml">com.intellij.modules.jcef</depends>
 
   <actions>
+    <action id="OpenCodeV2.ReviewPending"
+            class="com.zhucanle.opencodev2.ide.diff.ReviewPendingAction"
+            text="Review Pending OpenCode Changes">
+      <add-to-group group-id="ToolsMenu" anchor="after" relative-to-action="OpenCodeV2.QuickLaunch"/>
+    </action>
     <action id="OpenCodeV2.QuickLaunch"
             class="com.zhucanle.opencodev2.ide.QuickLaunchAction"
             text="Open OpenCode V2"

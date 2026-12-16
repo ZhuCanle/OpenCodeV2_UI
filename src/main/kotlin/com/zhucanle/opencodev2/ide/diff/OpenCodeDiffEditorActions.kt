@@ -5,10 +5,8 @@ import com.zhucanle.opencodev2.ide.session.SessionManager
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
-import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.service
-import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.ui.Messages
 
 private fun findEntryIndex(entries: List<DiffEntry>, filePath: String): Int {
@@ -16,34 +14,14 @@ private fun findEntryIndex(entries: List<DiffEntry>, filePath: String): Int {
     return if (idx >= 0) idx else 0
 }
 
-private fun closeCurrentDiffIfPossible(e: AnActionEvent) {
-    val project = e.project ?: return
-
-    // 尝试获取当前的 VirtualFile（Diff 视图通常是一个虚拟文件）
-    val virtualFile = e.getData(CommonDataKeys.VIRTUAL_FILE) ?: return
-    
-    // 只要文件存在，就尝试关闭它。DiffVirtualFile 通常是临时的。
-    // 如果是在普通编辑器里（不太可能，因为 Action 只在 Diff 上下文显示），关闭也是合理的。
-    FileEditorManager.getInstance(project).closeFile(virtualFile)
-}
-
 private fun openNextDiff(
     project: com.intellij.openapi.project.Project,
     batch: DiffReviewBatch,
-    previousIndex: Int,
-    closeEvent: AnActionEvent?
+    previousIndex: Int
 ) {
-    if (closeEvent != null) {
-        closeCurrentDiffIfPossible(closeEvent)
-    }
-
-    // Recheck after the close event: another turn may replace a snapshot before this runs.
     ApplicationManager.getApplication().invokeLater {
         if (project.isDisposed) return@invokeLater
-        val remaining = batch.remaining(project.service<SessionManager>())
-        if (remaining.isEmpty()) return@invokeLater
-        val nextIndex = previousIndex.coerceIn(0, remaining.lastIndex)
-        project.service<DiffViewerService>().showMultiFileDiff(remaining, nextIndex)
+        project.service<DiffViewerService>().advance(batch, previousIndex)
     }
 }
 
@@ -70,7 +48,7 @@ internal class AcceptFromDiffEditorAction(
             // Use the callback to navigate after accept completes
             sessionManager.acceptDiff(entry) { success ->
                 if (success) {
-                    openNextDiff(project, batch, previousIndex, e)
+                    openNextDiff(project, batch, previousIndex)
                 } else {
                     Messages.showWarningDialog(project, "Failed to stage $filePath", "Accept Failed")
                 }
@@ -145,7 +123,7 @@ internal class RejectFromDiffEditorAction(
         // Use the callback to navigate after reject completes (no more ProgressManager race)
         sessionManager.rejectDiff(entry) { success ->
             if (success) {
-                openNextDiff(project, batch, previousIndex, e)
+                openNextDiff(project, batch, previousIndex)
             } else {
                 Messages.showWarningDialog(project,
                     "Could not restore $filePath. The file may have changed since this diff was captured. " +
