@@ -1,6 +1,7 @@
 package com.zhucanle.opencodev2.ide.api
 
 import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
@@ -31,7 +32,7 @@ class SseResponseCleanupTest {
             }
         }.buffer()
         val body = object : ResponseBody() {
-            override fun contentType(): MediaType? = null
+            override fun contentType(): MediaType = "text/event-stream".toMediaType()
             override fun contentLength(): Long = -1
             override fun source(): BufferedSource = source
         }
@@ -43,9 +44,7 @@ class SseResponseCleanupTest {
         listener = SseEventListener("http://localhost:1", "/project", {}, {}, onDisconnected = {
             listener.disconnect()
             finished.countDown()
-        })
-        SseEventListener::class.java.getDeclaredField("client").apply { isAccessible = true }
-            .set(listener, transport)
+        }, transport = transport)
         try {
             listener.connect()
             assertTrue("Response processing must finish", finished.await(5, TimeUnit.SECONDS))

@@ -1,5 +1,6 @@
 package com.zhucanle.opencodev2.ide.integration
 
+import com.zhucanle.opencodev2.ide.connection.ConnectionAdapters
 import com.zhucanle.opencodev2.ide.OpenCodeService
 import com.zhucanle.opencodev2.ide.api.OpenCodeApiClient
 import com.zhucanle.opencodev2.ide.api.models.DiffEntry
@@ -286,22 +287,12 @@ class TestRunner(basePath: File, serverPort: Int) {
         // Real ApiClient pointed at the fake server; auth is not enforced unless the test opts in.
         val apiClient = OpenCodeApiClient("127.0.0.1", serverPort)
 
-        openCodeService = OpenCodeService(mockProject)
-        openCodeService.setTestDeps(sessionManager, mockDiffViewer, apiClient)
-
-        // Run UI callbacks inline. UI services (notifications, diff windows) are not initialized in
-        // a plain unit test, so swallow their failures the same way the production EDT would.
-        openCodeService.invokeLater = { runnable ->
-            try {
-                runnable.run()
-            } catch (e: Throwable) {
-                println("[TestRunner] UI callback skipped: ${e.message}")
-            }
-        }
-
-        val connectMethod = OpenCodeService::class.java.getDeclaredMethod("connectToSse")
-        connectMethod.isAccessible = true
-        connectMethod.invoke(openCodeService)
+        val adapters = ConnectionAdapters(ui = { runnable ->
+            // Plain JVM tests have no notification service.
+            runCatching { runnable.run() }
+        })
+        openCodeService = OpenCodeService(mockProject, adapters, sessionManager, mockDiffViewer, apiClient)
+        openCodeService.connectToSse()
     }
 
     /** Blocks until the fake server sees the plugin's SSE connection. */
@@ -363,13 +354,13 @@ class TestSessionManager(project: Project) : SessionManager(project) {
 
     override fun createSystemLabel(name: String): Label? = null
 
-    override fun onTurnStart(sessionId: String): Boolean {
+    override fun onTurnStart(sessionId: String, current: () -> Boolean): Boolean {
         simulatedCreatedFiles.clear()
         simulatedVfsChangedFiles.clear()
         simulatedServerEditedFiles.clear()
         simulatedUserEditedFiles.clear()
         simulatedCapturedContent.clear()
-        val started = super.onTurnStart(sessionId)
+        val started = super.onTurnStart(sessionId, current)
         if (started) turnStartCount.incrementAndGet()
         return started
     }
@@ -388,8 +379,8 @@ class TestSessionManager(project: Project) : SessionManager(project) {
     /** Turns this window has started; lets a test assert that a foreign turn was ignored. */
     fun turnStarts(): Int = turnStartCount.get()
 
-    override fun onTurnEnd(sessionId: String): com.zhucanle.opencodev2.ide.session.TurnSnapshot? {
-        val realSnapshot = super.onTurnEnd(sessionId) ?: return null
+    override fun onTurnEnd(sessionId: String, current: () -> Boolean): com.zhucanle.opencodev2.ide.session.TurnSnapshot? {
+        val realSnapshot = super.onTurnEnd(sessionId, current) ?: return null
 
         // Merge simulated data into the snapshot so the pipeline sees a realistic turn.
         return realSnapshot.copy(

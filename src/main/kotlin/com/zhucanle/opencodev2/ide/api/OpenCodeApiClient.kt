@@ -67,18 +67,18 @@ open class OpenCodeApiClient(
     fun getSessions(directory: String): List<Session> {
         val url = "$baseUrl/api/session?directory=${encode(serverPath(directory))}"
         val type = object : TypeToken<List<Session>>() {}.type
-        val data = readData(url)
+        val data = parseData(requireBody(url))
         if (data == null || !data.isJsonArray || data.asJsonArray.any {
                 !it.isJsonObject || it.asJsonObject.get("id")?.let { id ->
                     id.isJsonPrimitive && id.asJsonPrimitive.isString && id.asString.isNotBlank()
                 } != true
             }) {
-            throw IOException("Could not read session ownership from $url")
+            throw IOException("Invalid session ownership")
         }
         return try {
             gson.fromJson<List<Session>>(data, type)
         } catch (e: Exception) {
-            throw IOException("Invalid session list from $url", e)
+            throw IOException("Invalid session list")
         }
     }
 
@@ -112,7 +112,7 @@ open class OpenCodeApiClient(
         val type = object : TypeToken<List<FileDiff>>() {}.type
         val diffs = readDataArray<FileDiff>(url, type)
         if (diffs.isNotEmpty()) {
-            logger.info("[API] Received ${diffs.size} diffs for session $sessionId")
+            logger.info("[API] Received ${diffs.size} diffs")
         }
         return diffs
     }
@@ -152,9 +152,15 @@ open class OpenCodeApiClient(
      */
     fun probeAuth(directory: String): AuthProbeResult {
         val url = "$baseUrl/api/session?directory=${encode(serverPath(directory))}"
-        val code = getStatusCode(url) ?: return AuthProbeResult.INDETERMINATE
+        val code = try {
+            requireBody(url)
+            return AuthProbeResult.ACCEPTED
+        } catch (error: HttpError) {
+            error.status
+        } catch (_: IOException) {
+            return AuthProbeResult.INDETERMINATE
+        }
         return when {
-            code in 200..299 -> AuthProbeResult.ACCEPTED
             code == 401 || code == 403 -> AuthProbeResult.REJECTED
             else -> AuthProbeResult.INDETERMINATE
         }
@@ -170,12 +176,15 @@ open class OpenCodeApiClient(
      * `{version, pid, urls, paths, capabilities}` object rather than a `{data: ...}` envelope.
      * Returns null when the request fails or the `version` field is absent.
      */
-    fun getServerVersion(): String? {
-        val body = getRaw("$baseUrl/api/info") ?: return null
+    fun getServerVersion(): String? = runCatching { readInfo() }.getOrNull()
+
+    /** A missing version is compatible; an HTTP failure is not. */
+    internal fun readInfo(): String? {
+        val body = requireBody("$baseUrl/api/info")
         val root = try {
             JsonParser.parseString(body)
         } catch (e: Exception) {
-            logger.debug("[API] Malformed /api/info JSON: ${e.message}")
+            logger.debug("[API] Malformed /api/info JSON")
             return null
         }
         if (!root.isJsonObject) return null
@@ -201,15 +210,18 @@ open class OpenCodeApiClient(
      * the request fails (non-2xx, network error) or the envelope carries no `data` element.
      */
     private fun readData(url: String): JsonElement? {
-        val body = getRaw(url) ?: return null
+        return getRaw(url)?.let(::parseData)
+    }
+
+    private fun parseData(body: String): JsonElement? {
         val root = try {
             JsonParser.parseString(body)
         } catch (e: Exception) {
-            logger.warn("[API] Malformed JSON from $url: ${e.message}")
+            logger.warn("[API] Malformed JSON")
             return null
         }
         if (!root.isJsonObject) {
-            logger.warn("[API] Unexpected non-object envelope from $url")
+            logger.warn("[API] Unexpected non-object envelope")
             return null
         }
         return root.asJsonObject.get("data")
@@ -225,7 +237,7 @@ open class OpenCodeApiClient(
         return try {
             gson.fromJson<List<T>>(data, type) ?: emptyList()
         } catch (e: Exception) {
-            logger.warn("[API] Failed to parse data array from $url: ${e.message}")
+            logger.warn("[API] Failed to parse data array")
             emptyList()
         }
     }
@@ -240,7 +252,7 @@ open class OpenCodeApiClient(
         return try {
             gson.fromJson(data, Session::class.java)
         } catch (e: Exception) {
-            logger.warn("[API] Failed to parse session from $url: ${e.message}")
+            logger.warn("[API] Failed to parse session")
             null
         }
     }
@@ -248,44 +260,26 @@ open class OpenCodeApiClient(
     /**
      * Executes a GET and returns the raw UTF-8 body, or null on non-2xx / network failure.
      */
-    private fun getRaw(url: String): String? {
-        val request = Request.Builder().url(url).get().build()
-        val startTime = System.currentTimeMillis()
-        return try {
-            client.newCall(request).execute().use { response ->
-                val duration = System.currentTimeMillis() - startTime
-                if (response.isSuccessful) {
-                    logger.debug("[API] Success: GET $url (took ${duration}ms)")
-                    // Force UTF-8 decoding: the server may omit a charset and would otherwise
-                    // mangle non-ASCII content.
-                    response.body?.bytes()?.toString(Charsets.UTF_8)
-                } else {
-                    val bodyPreview = try { response.peekBody(1024).string() } catch (_: Exception) { "no body" }
-                    logger.warn("[API] Failed: GET $url (HTTP ${response.code}, took ${duration}ms). Response: $bodyPreview")
-                    null
-                }
+    private fun getRaw(url: String): String? = try {
+        requireBody(url)
+    } catch (_: IOException) {
+        null
+    }
+
+    internal class HttpError(val status: Int) : IOException("HTTP $status")
+
+    private fun requireBody(url: String): String {
+        val request = Request.Builder().url(url).build()
+        return client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                logger.debug("[API] GET failed: HTTP ${response.code}")
+                throw HttpError(response.code)
             }
-        } catch (e: Exception) {
-            logger.debug("[API] Error: GET $url -> ${e.message}")
-            null
+            response.body?.bytes()?.toString(Charsets.UTF_8) ?: throw IOException("Missing response body")
         }
     }
 
-    /**
-     * Executes a GET and returns the HTTP status code, or null on network failure.
-     *
-     * Unlike [getRaw] this reports the code even for non-2xx responses, which is what the auth
-     * probe needs to distinguish "authenticated" (2xx) from "rejected" (401/403).
-     */
-    private fun getStatusCode(url: String): Int? {
-        val request = Request.Builder().url(url).get().build()
-        return try {
-            client.newCall(request).execute().use { response -> response.code }
-        } catch (e: Exception) {
-            logger.debug("[API] Error: GET $url -> ${e.message}")
-            null
-        }
-    }
+    internal fun cancelRequests() = client.dispatcher.cancelAll()
 
     private fun serverPath(directory: String): String = PathUtil.toOpenCodeServerPath(directory)
 

@@ -1,7 +1,7 @@
 package com.zhucanle.opencodev2.ide
 
+import com.zhucanle.opencodev2.ide.connection.ConnectionAdapters
 import com.zhucanle.opencodev2.ide.terminal.TtyTerminalTextWriter
-import com.intellij.openapi.components.service
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.jediterm.terminal.TtyConnector
 import java.io.ByteArrayOutputStream
@@ -65,16 +65,9 @@ class TerminalPasteTest : BasePlatformTestCase() {
         override fun close() {}
     }
 
-    private lateinit var service: OpenCodeService
-
-    override fun setUp() {
-        super.setUp()
-        service = project.service()
-    }
-
     fun testPasteWritesReferenceVerbatimToTerminalTty() {
         val tty = FakeTtyConnector()
-        service.terminalTextWriterProvider = { TtyTerminalTextWriter(tty) }
+        val service = OpenCodeService(project, ConnectionAdapters(writer = { TtyTerminalTextWriter(tty) }))
 
         assertTrue("paste must report success once the TTY accepted the text", service.pasteToTerminal("@a.kt "))
 
@@ -83,7 +76,7 @@ class TerminalPasteTest : BasePlatformTestCase() {
 
     fun testPastePreservesEditorSelectionReference() {
         val tty = FakeTtyConnector()
-        service.terminalTextWriterProvider = { TtyTerminalTextWriter(tty) }
+        val service = OpenCodeService(project, ConnectionAdapters(writer = { TtyTerminalTextWriter(tty) }))
 
         assertTrue(service.pasteToTerminal("@src/A.kt#L3-9 "))
 
@@ -91,14 +84,14 @@ class TerminalPasteTest : BasePlatformTestCase() {
     }
 
     fun testPasteReturnsFalseWithoutTerminal() {
-        service.terminalTextWriterProvider = { null }
+        val service = OpenCodeService(project)
 
         assertFalse("paste without a live terminal must fail so the caller can retry", service.pasteToTerminal("@a.kt "))
     }
 
     fun testPasteReturnsFalseForBlankText() {
         val tty = FakeTtyConnector()
-        service.terminalTextWriterProvider = { TtyTerminalTextWriter(tty) }
+        val service = OpenCodeService(project, ConnectionAdapters(writer = { TtyTerminalTextWriter(tty) }))
 
         assertFalse(service.pasteToTerminal("   "))
         assertEquals("", tty.writtenText)

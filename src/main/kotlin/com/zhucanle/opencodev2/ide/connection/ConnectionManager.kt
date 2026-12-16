@@ -1,0 +1,153 @@
+package com.zhucanle.opencodev2.ide.connection
+
+import com.zhucanle.opencodev2.ide.api.OpenCodeApiClient
+import com.zhucanle.opencodev2.ide.api.SseAuthException
+import com.zhucanle.opencodev2.ide.api.SseEventListener
+import com.zhucanle.opencodev2.ide.api.models.OpenCodeEvent
+import com.zhucanle.opencodev2.ide.util.ReconnectPolicy
+import com.zhucanle.opencodev2.ide.util.ServiceEndpoint
+
+import java.util.concurrent.FutureTask
+
+/** UI transitions run on the EDT. Only publication and stream callbacks serialize with invalidation;
+ * discovery, probes and TTY writes never hold the state lock. */
+internal class ConnectionManager(
+    private val adapters: ConnectionAdapters,
+    private val expired: () -> Boolean
+) {
+    @Volatile var current = ConnectionContext(0, false, false, null, null)
+        private set
+    @Volatile private var disposed = false
+    @Volatile var connected = false
+        private set
+    private val jobs = mutableSetOf<FutureTask<Unit>>()
+    private var listener: SseEventListener? = null
+    private val policy = ReconnectPolicy()
+    private var everConnected = false
+    private var authReported = false
+    @Volatile private var attempt = 0L
+    @Volatile var successfulStreams = 0L
+        private set
+
+    fun valid(context: ConnectionContext) = !disposed && current === context && !expired()
+
+    @Synchronized
+    fun begin(local: Boolean, web: Boolean, directory: String?, endpoint: ServiceEndpoint? = null): ConnectionContext {
+        if (disposed) return current
+        current = ConnectionContext(current.generation + 1, local, web, directory, endpoint)
+        synchronized(jobs) { jobs.toList() }.forEach { it.cancel(true) }
+        listener?.disconnect()
+        listener = null
+        connected = false
+        everConnected = false
+        authReported = false
+        policy.reset()
+        return current
+    }
+
+    @Synchronized
+    fun restart(context: ConnectionContext): ConnectionContext {
+        if (!valid(context)) return current
+        return begin(context.local, context.web, context.directory, context.endpoint.takeUnless { context.local })
+    }
+
+    @Synchronized
+    fun dispose() {
+        begin(false, false, null)
+        disposed = true
+    }
+
+    fun ui(context: ConnectionContext, action: () -> Unit) {
+        adapters.ui(Runnable { if (valid(context)) action() })
+    }
+
+    fun worker(context: ConnectionContext, delay: Long = 0, action: () -> Unit) {
+        val task = object : FutureTask<Unit>({ if (valid(context)) action() }, Unit) {
+            override fun done() {
+                synchronized(jobs) { jobs.remove(this) }
+            }
+        }
+        // TurnTracker can enqueue work while holding its barrier lock. It must not need
+        // the stream lock, since losing a stream also clears TurnTracker.
+        synchronized(jobs) {
+            if (!valid(context)) return
+            jobs.add(task)
+        }
+        adapters.schedule(delay, task)
+    }
+
+    interface Events {
+        fun seeded(ids: List<String>, version: String?)
+        fun event(event: OpenCodeEvent)
+        fun opened()
+        fun lost()
+        fun rejected()
+        fun recover(action: ReconnectPolicy.Action)
+    }
+
+    /** Each attempt owns exactly one handshake. A new stream always re-seeds ownership. */
+    fun connect(context: ConnectionContext, client: OpenCodeApiClient, directory: String, events: Events) {
+        val id = synchronized(this) {
+            if (!valid(context) || listener != null) return
+            ++attempt
+        }
+        fun publish(action: () -> Unit) = synchronized(this) {
+            if (valid(context) && id == attempt) action()
+        }
+        fun reject() {
+            if (!authReported) {
+                authReported = true
+                events.rejected()
+            }
+        }
+        fun failed() {
+            val retryId = ++attempt
+            listener = null
+            if (connected) {
+                connected = false
+                events.lost()
+            }
+            if (everConnected || context.local) {
+                events.recover(policy.onFailure(context.local, System.currentTimeMillis()))
+            }
+            worker(context, RETRY_INTERVAL_MS) {
+                if (attempt == retryId) connect(context, client, directory, events)
+            }
+        }
+        try {
+            val version = client.readInfo()
+            if (!valid(context)) return
+            val ids = client.getSessions(directory).map { it.id }
+            publish {
+                events.seeded(ids, version)
+                val stream = client.createEventListener(
+                    directory,
+                    // History, Git and read actions must never block EDT invalidation.
+                    onEvent = { event -> if (valid(context) && id == attempt) events.event(event) },
+                    onError = { error -> publish { if (error is SseAuthException) reject() } },
+                    onConnected = {
+                        publish {
+                            successfulStreams++
+                            connected = true
+                            policy.onConnected()
+                            if (!everConnected) events.opened()
+                            everConnected = true
+                        }
+                    },
+                    onDisconnected = { publish { failed() } }
+                )
+                listener = stream
+                stream.connect()
+            }
+        } catch (error: Exception) {
+            publish {
+                if (error is OpenCodeApiClient.HttpError && error.status in setOf(401, 403)) reject()
+                failed()
+            }
+        }
+    }
+
+    companion object {
+        private const val RETRY_INTERVAL_MS = 5_000L
+    }
+}

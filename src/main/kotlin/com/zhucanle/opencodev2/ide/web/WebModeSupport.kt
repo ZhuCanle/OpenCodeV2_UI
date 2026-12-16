@@ -68,7 +68,14 @@ object WebModeSupport {
         return requestOrigin.equals(target, ignoreCase = true)
     }
 
-    fun openWebTab(project: Project, host: String, port: Int, password: String? = null, onClose: () -> Unit): OpenCodeWebVirtualFile? {
+    fun openWebTab(
+        project: Project,
+        host: String,
+        port: Int,
+        password: String? = null,
+        isCurrent: () -> Boolean = { true },
+        onClose: () -> Unit
+    ): OpenCodeWebVirtualFile? {
         if (!isJcefSupported()) {
             Messages.showErrorDialog(project, "JCEF (Embedded Browser) is not supported in this IDE environment.", "Web Interface Error")
             return null
@@ -86,7 +93,7 @@ object WebModeSupport {
         OpenCodeWebFileEditorProvider.registerCallback(virtualFile, onClose)
 
         ApplicationManager.getApplication().invokeLater {
-            if (project.isDisposed) {
+            if (project.isDisposed || !isCurrent()) {
                 // The tab will never open: drop the callback so it (and the password) does not stay
                 // in the provider's static map.
                 OpenCodeWebFileEditorProvider.unregisterCallback(virtualFile)

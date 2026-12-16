@@ -119,7 +119,7 @@ class OpenCodeTerminalFileEditorProvider : FileEditorProvider, DumbAware {
             // the editor's widget, which dispose() clears, and a missing process means the opencode
             // child process is left running.
             if (notifyService && project != null && !project.isDisposed) {
-                runCatching { project.service<OpenCodeService>().onTerminalDisposed() }
+                runCatching { project.service<OpenCodeService>().onTerminalDisposed(file) }
                     .onFailure { logger.warn("Could not reset the OpenCode connection after terminal disposal", it) }
             }
 

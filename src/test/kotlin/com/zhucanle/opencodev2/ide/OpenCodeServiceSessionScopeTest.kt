@@ -1,5 +1,6 @@
 package com.zhucanle.opencodev2.ide
 
+import com.zhucanle.opencodev2.ide.connection.ConnectionAdapters
 import com.intellij.history.Label
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.testFramework.PlatformTestUtil
@@ -35,7 +36,7 @@ import java.util.concurrent.TimeUnit
  * that session's diff in its own frame — the "diff appears in the wrong project" bug.
  *
  * Ownership is seeded from the server's directory-scoped session list on connect
- * ([OpenCodeService.setTestDeps]'s `ownedSessionIds` stands in for that list here) and extended by
+ * (the constructor parameter `ownedSessionIds` stands in for that list here) and extended by
  * the location-scoped `session.created` / `session.step.ended` frames.
  */
 class OpenCodeServiceSessionScopeTest : BasePlatformTestCase() {
@@ -44,12 +45,12 @@ class OpenCodeServiceSessionScopeTest : BasePlatformTestCase() {
     private class RecordingSessionManager(project: Project) : SessionManager(project) {
         val started = CopyOnWriteArrayList<String>()
 
-        override fun onTurnStart(sessionId: String): Boolean {
+        override fun onTurnStart(sessionId: String, current: () -> Boolean): Boolean {
             started.add(sessionId)
             return true
         }
 
-        override fun onTurnEnd(sessionId: String): TurnSnapshot? = null
+        override fun onTurnEnd(sessionId: String, current: () -> Boolean): TurnSnapshot? = null
 
         override fun createSystemLabel(name: String): Label? = null
     }
@@ -62,8 +63,8 @@ class OpenCodeServiceSessionScopeTest : BasePlatformTestCase() {
         super.setUp()
         sessionManager = RecordingSessionManager(project)
         diffViewer = DiffViewerService(project)
-        service = OpenCodeService(project)
-        service.setTestDeps(
+        service = OpenCodeService(
+            project, ConnectionAdapters(),
             sessionManager,
             diffViewer,
             OpenCodeApiClient("127.0.0.1", 1),
@@ -113,7 +114,7 @@ class OpenCodeServiceSessionScopeTest : BasePlatformTestCase() {
                 return emptyList()
             }
         }
-        service.setTestDeps(manager, diffViewer, client)
+        val service = OpenCodeService(project, ConnectionAdapters(), manager, diffViewer, client)
         val gson = GsonBuilder().registerTypeAdapter(OpenCodeEvent::class.java, OpenCodeEventDeserializer()).create()
         fun inbox(event: String, role: String) {
             val json = """{"type":"session.inbox.$event","data":{"sessionID":"ses_own",
@@ -158,7 +159,7 @@ class OpenCodeServiceSessionScopeTest : BasePlatformTestCase() {
                 return emptyList()
             }
         }
-        service.setTestDeps(manager, diffViewer, client)
+        val service = OpenCodeService(project, ConnectionAdapters(), manager, diffViewer, client)
         service.handleEvent(SessionExecutionStartedEvent("ses_own"))
         service.handleEvent(SessionExecutionEndedEvent("ses_own", "succeeded"))
         service.handleEvent(SessionStepEndedEvent("ses_own", "msg_step", listOf("shared.kt")))

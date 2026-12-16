@@ -35,6 +35,8 @@ class FakeOpenCodeServer(val port: Int) {
     private var infoResponse = DEFAULT_INFO
     @Volatile private var sessionsResponse = """{"data":[]}"""
     @Volatile private var sessionsStatus = 200
+    val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+    @Volatile var handshakeStatus = 200
     private var activeSessionResponse = """{"data":{}}"""
 
     /** Query strings received on `GET /api/session/{id}/diff`. */
@@ -54,6 +56,7 @@ class FakeOpenCodeServer(val port: Int) {
         }
 
         server.createContext("/api/info") { ex ->
+            requests.add("info")
             withAuth(ex) { respondJson(ex, 200, infoResponse) }
         }
 
@@ -62,6 +65,7 @@ class FakeOpenCodeServer(val port: Int) {
         }
 
         server.createContext("/api/session") { ex ->
+            requests.add("session")
             withAuth(ex) {
                 val path = ex.requestURI.path
                 when {
@@ -73,7 +77,11 @@ class FakeOpenCodeServer(val port: Int) {
         }
 
         server.createContext("/api/event") { ex ->
-            withAuth(ex) { streamEvents(ex) }
+            requests.add("event")
+            withAuth(ex) {
+                if (handshakeStatus == 200) streamEvents(ex)
+                else respondJson(ex, handshakeStatus, "{}")
+            }
         }
 
         server.executor = Executors.newCachedThreadPool()
@@ -83,6 +91,8 @@ class FakeOpenCodeServer(val port: Int) {
         server.start()
         println("  [FakeServer] Started on port $port")
     }
+
+    fun closeStreams() = sseClients.toList().forEach { it.close() }
 
     fun stop() {
         server.stop(0)

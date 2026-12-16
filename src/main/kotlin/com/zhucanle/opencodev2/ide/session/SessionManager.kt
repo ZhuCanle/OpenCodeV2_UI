@@ -383,11 +383,12 @@ open class SessionManager(private val project: Project) : Disposable {
      *
      * @return true when a new turn was started; false when that session already has one running
      */
-    open fun onTurnStart(sessionId: String): Boolean {
+    open fun onTurnStart(sessionId: String, current: () -> Boolean = { true }): Boolean {
         val version = scopeVersion.get()
         val generation = turnVersion.get()
         val number = synchronized(scopeLock) {
-            if (turns.containsKey(sessionId) || version != scopeVersion.get() || generation != turnVersion.get()) {
+            if (!current() || turns.containsKey(sessionId) ||
+                version != scopeVersion.get() || generation != turnVersion.get()) {
                 return false
             }
             turnCounter.incrementAndGet().also { latestExecution[sessionId] = ReviewExecution(it) }
@@ -399,16 +400,22 @@ open class SessionManager(private val project: Project) : Disposable {
             val gap = gapChangedFiles.toList()
             logger.info("Syncing ${gap.size} gap-changed files to known state")
             updateKnownState(gap, version, generation)
-            gapChangedFiles.removeAll(gap.toSet())
+            synchronized(scopeLock) {
+                if (!current() || generation != turnVersion.get()) return false
+                gapChangedFiles.removeAll(gap.toSet())
+            }
         }
-        lateVfsChangedFiles.clear()
-        lateAiCreatedFiles.clear()
+        synchronized(scopeLock) {
+            if (!current() || generation != turnVersion.get()) return false
+            lateVfsChangedFiles.clear()
+            lateAiCreatedFiles.clear()
+        }
 
         val checkout = GitCheckoutBaseline.capture(currentBasePath())
         val state = TurnState(number, createSystemLabel("OpenCode Turn #$number Start"), version, generation, checkout)
         state.knownAtStart = lastKnownFileStates.snapshot()
         synchronized(scopeLock) {
-            if (version != scopeVersion.get() || generation != turnVersion.get() ||
+            if (!current() || version != scopeVersion.get() || generation != turnVersion.get() ||
                 latestExecution[sessionId]?.number != number) return false
             turns[sessionId] = state
         }
@@ -422,8 +429,11 @@ open class SessionManager(private val project: Project) : Disposable {
      *
      * @return the state needed for diff processing, or null when [sessionId] had no active turn
      */
-    open fun onTurnEnd(sessionId: String): TurnSnapshot? {
-        val state = turns.remove(sessionId)
+    open fun onTurnEnd(sessionId: String, current: () -> Boolean = { true }): TurnSnapshot? {
+        val state = synchronized(scopeLock) {
+            if (!current()) return null
+            turns.remove(sessionId)
+        }
         if (state == null) {
             logger.warn("[Session $sessionId] onTurnEnd: no active turn, ignored")
             return null
@@ -464,7 +474,7 @@ open class SessionManager(private val project: Project) : Disposable {
     /**
      * Called when OpenCode edits a file (from the `session.step.ended` SSE event's `files[]`).
      */
-    fun onFileEdited(sessionId: String, filePath: String) {
+    fun onFileEdited(sessionId: String, filePath: String, current: () -> Boolean = { true }) {
         if (!isOwnedChange(filePath)) {
             logger.info("[Scope] Ignoring server-reported edit outside the project: $filePath")
             return
@@ -476,7 +486,7 @@ open class SessionManager(private val project: Project) : Disposable {
             return
         }
         synchronized(scopeLock) {
-            if (turns[sessionId] !== state) return
+            if (!current() || turns[sessionId] !== state) return
             claim(relativePath, state.number)
             state.serverEditedFiles.add(relativePath)
         }

@@ -17,6 +17,72 @@ import javax.swing.JRadioButton
  * for a free port before it opened, which is exactly the kind of blocking work that breaks here.
  */
 class ConnectDialogTest : BasePlatformTestCase() {
+    fun testCredentialMigrationOnlyMatchesKnownEndpointAndKeepsPasswordsSeparate() {
+        val data = mutableMapOf("OpenCodeV2/serverPassword" to "old")
+        val store = EndpointPasswords({ data[it] }, { key, value ->
+            if (value == null) data.remove(key) else data[key] = value
+        })
+        assertNull(store.load("two:42", "one:42", null))
+        assertNull(store.load("one:43", "one:42", null))
+        assertNull(store.load("one:42", null, null))
+        assertEquals("old", store.load("one:42", "one:42", null))
+        assertFalse(data.containsKey("OpenCodeV2/serverPassword"))
+        store.save("two:42", "second")
+        assertEquals("second", store.load("two:42", null, null))
+        assertEquals("old", store.load("one:42", null, null))
+    }
+
+    fun testChangingAddressClearsTypedPassword() {
+        val dialog = OpenCodeConnectDialog(project)
+        try {
+            val panel = invoke(dialog, "createCenterPanel") as JComponent
+            radio(panel, "Remote server").isSelected = true
+            val fields = panel.descendants()
+            val address = fields.filterIsInstance<com.intellij.ui.components.JBTextField>().first()
+            val password = fields.filterIsInstance<javax.swing.JPasswordField>().first()
+            address.text = "one.example:1234"
+            password.text = "first"
+            address.text = "two.example:1234"
+            assertEquals(0, password.password.size)
+        } finally {
+            Disposer.dispose(dialog.disposable)
+        }
+    }
+
+    fun testProjectPathOverridesGlobalAndMissingLocalDirectoryIsRejected() {
+        val key = "opencode.customBasePath"
+        val local = PropertiesComponent.getInstance(project)
+        val otherProject = com.intellij.openapi.project.ProjectManager.getInstance().defaultProject
+        val other = PropertiesComponent.getInstance(otherProject)
+        val global = PropertiesComponent.getInstance()
+        val previous = global.getValue(key)
+        val previousLocal = local.getValue(key)
+        val previousOther = other.getValue(key)
+        global.setValue(key, "/other-project")
+        local.setValue(key, "/missing-opencode-directory")
+        other.setValue(key, "/second-project")
+        val dialog = OpenCodeConnectDialog(project)
+        try {
+            val panel = invoke(dialog, "createCenterPanel") as JComponent
+            val path = panel.descendants().filterIsInstance<javax.swing.JComboBox<*>>().first()
+            assertEquals("/missing-opencode-directory", path.editor.item)
+            assertFalse(OpenCodeConnectDialog.isLocalDirectory(path.editor.item.toString()))
+            assertTrue(OpenCodeConnectDialog.isLocalDirectory(System.getProperty("java.io.tmpdir")))
+            val second = OpenCodeConnectDialog(otherProject)
+            try {
+                val secondPanel = invoke(second, "createCenterPanel") as JComponent
+                val secondPath = secondPanel.descendants().filterIsInstance<javax.swing.JComboBox<*>>().first()
+                assertEquals("/second-project", secondPath.editor.item)
+            } finally {
+                Disposer.dispose(second.disposable)
+            }
+        } finally {
+            local.setValue(key, previousLocal)
+            other.setValue(key, previousOther)
+            global.setValue(key, previous)
+            Disposer.dispose(dialog.disposable)
+        }
+    }
 
     fun testDialogOpensInLocalMode() {
         ApplicationManager.getApplication().invokeAndWait {

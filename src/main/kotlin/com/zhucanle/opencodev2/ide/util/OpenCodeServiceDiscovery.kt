@@ -18,7 +18,9 @@ data class ServiceEndpoint(
     val host: String,
     val port: Int,
     val password: String?,
-)
+) {
+    override fun toString() = "ServiceEndpoint(host=$host, port=$port)"
+}
 
 /**
  * Discovers the OpenCode v2 background service.
@@ -118,7 +120,7 @@ object OpenCodeServiceDiscovery {
             }
             password.asString?.takeIf { it.isNotEmpty() }
         } catch (e: Exception) {
-            logger.debug("Failed to read service password from ${serviceFile.path}: ${e.message}")
+            logger.debug("Could not read the OpenCode service password")
             null
         }
     }

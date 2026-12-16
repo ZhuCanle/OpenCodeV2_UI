@@ -1,13 +1,13 @@
 package com.zhucanle.opencodev2.ide.actions
 
+import com.zhucanle.opencodev2.ide.connection.ConnectionAdapters
 import com.zhucanle.opencodev2.ide.OpenCodeService
 import com.zhucanle.opencodev2.ide.SendSelectionToTerminalAction
-import com.zhucanle.opencodev2.ide.api.OpenCodeApiClient
 import com.zhucanle.opencodev2.ide.terminal.TerminalTextWriter
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
-import com.intellij.openapi.components.service
+import com.intellij.testFramework.replaceService
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.util.concurrent.CopyOnWriteArrayList
@@ -25,12 +25,11 @@ class SendSelectionToTerminalActionTest : BasePlatformTestCase() {
 
     override fun setUp() {
         super.setUp()
-        service = project.service()
-        // The API client is only needed so the service considers itself connected; the paste itself
-        // must not touch the API any more.
-        service.setTestDeps(project.service(), project.service(), OpenCodeApiClient("127.0.0.1", 1))
         pasted = CopyOnWriteArrayList()
-        service.terminalTextWriterProvider = { TerminalTextWriter { text -> pasted.add(text); true } }
+        service = OpenCodeService(project, ConnectionAdapters(writer = {
+            TerminalTextWriter { text -> pasted.add(text) }
+        }))
+        project.replaceService(OpenCodeService::class.java, service, testRootDisposable)
     }
 
     fun testDirectorySelectionSendsDirectoryPath() {

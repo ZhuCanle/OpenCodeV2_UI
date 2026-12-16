@@ -1,5 +1,6 @@
 package com.zhucanle.opencodev2.ide.session
 
+import com.zhucanle.opencodev2.ide.connection.ConnectionAdapters
 import com.intellij.history.ByteContent
 import com.intellij.history.Label
 import com.intellij.openapi.application.ApplicationListener
@@ -173,8 +174,8 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         lateinit var snapshot: TurnSnapshot
         Disposer.dispose(manager)
         manager = object : SessionManager(project) {
-            override fun onTurnEnd(sessionId: String): TurnSnapshot {
-                snapshot = checkNotNull(super.onTurnEnd(sessionId)).copy(
+            override fun onTurnEnd(sessionId: String, current: () -> Boolean): TurnSnapshot {
+                snapshot = checkNotNull(super.onTurnEnd(sessionId, current)).copy(
                     capturedBeforeContent = names.associateWith { "original" }
                 )
                 return snapshot
@@ -195,10 +196,8 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
                 shown.addAll(entries.map { it.file })
             }
         }
-        val service = OpenCodeService(project)
         val callbacks = LinkedBlockingQueue<Runnable>()
-        service.setTestDeps(manager, viewer, client)
-        service.invokeLater = { callbacks.add(it) }
+        val service = OpenCodeService(project, ConnectionAdapters(ui = { callbacks.add(it) }), manager, viewer, client)
         try {
             service.handleEvent(SessionExecutionStartedEvent("s"))
             service.handleEvent(SessionStepEndedEvent("s", "step", names))

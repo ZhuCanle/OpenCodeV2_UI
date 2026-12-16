@@ -1,8 +1,5 @@
 package com.zhucanle.opencodev2.ide.integration
 
-import com.zhucanle.opencodev2.ide.OpenCodeService
-import com.zhucanle.opencodev2.ide.api.OpenCodeApiClient
-import com.zhucanle.opencodev2.ide.diff.DiffViewerService
 import com.zhucanle.opencodev2.ide.session.SessionManager
 import com.intellij.openapi.components.service
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
@@ -26,20 +23,7 @@ class RealProcessIntegrationTest : BasePlatformTestCase() {
     // ==================== Tests ====================
 
     fun testAcceptAndReject() {
-        val service = project.service<OpenCodeService>()
         val sm = project.service<SessionManager>()
-        // The diff pipeline is exercised directly, so no live server is required here.
-        val client = OpenCodeApiClient("127.0.0.1", 0)
-
-        // Mock DiffViewerService to capture entries without trying to open real UI windows
-        val mockDiffViewer = object : DiffViewerService(project) {
-            override fun showMultiFileDiff(entries: List<com.zhucanle.opencodev2.ide.api.models.DiffEntry>, initialIndex: Int?) {
-                println("MockViewer showing ${entries.size} diffs")
-            }
-        }
-
-        service.setTestDeps(sm, mockDiffViewer, client)
-
         // Setup Git Repo in temp project
         val projectDir = File(checkNotNull(project.basePath) { "project basePath is null" })
         if (!projectDir.exists()) projectDir.mkdirs()
@@ -129,15 +113,7 @@ class RealProcessIntegrationTest : BasePlatformTestCase() {
     }
 
     fun testEmptyFileSafety() {
-        val service = project.service<OpenCodeService>()
         val sm = project.service<SessionManager>()
-        val client = OpenCodeApiClient("127.0.0.1", 0)
-
-        val mockDiffViewer = object : DiffViewerService(project) {
-            override fun showMultiFileDiff(entries: List<com.zhucanle.opencodev2.ide.api.models.DiffEntry>, initialIndex: Int?) {}
-        }
-
-        service.setTestDeps(sm, mockDiffViewer, client)
 
         val projectDir = File(checkNotNull(project.basePath) { "project basePath is null" })
         if (!projectDir.exists()) projectDir.mkdirs()

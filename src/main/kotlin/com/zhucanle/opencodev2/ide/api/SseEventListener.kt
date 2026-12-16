@@ -8,12 +8,9 @@ import com.google.gson.GsonBuilder
 import com.google.gson.JsonElement
 import com.google.gson.JsonParser
 import com.intellij.openapi.diagnostic.Logger
-import com.intellij.util.concurrency.AppExecutorUtil
 import okhttp3.*
 import java.io.IOException
-import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Raised when the `/api/event` handshake is rejected with HTTP 401/403.
@@ -34,12 +31,12 @@ class SseEventListener(
     private val onConnected: () -> Unit = {},
     private val onDisconnected: () -> Unit = {},
     private val username: String? = null,
-    private val password: String? = null
+    private val password: String? = null,
+    transport: Call.Factory? = null
 ) {
     private val logger = Logger.getInstance(SseEventListener::class.java)
 
     companion object {
-        private const val SSE_RECONNECT_DELAY_MS = 3000L
 
         private val frameGson = GsonBuilder()
             .registerTypeAdapter(OpenCodeEvent::class.java, OpenCodeEventDeserializer())
@@ -106,7 +103,7 @@ class SseEventListener(
         }
     }
 
-    private val client = OkHttpClient.Builder()
+    private val client = transport ?: OkHttpClient.Builder()
         .proxy(java.net.Proxy.NO_PROXY)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -127,27 +124,14 @@ class SseEventListener(
         .build()
 
     private var call: Call? = null
-    private val isConnected = AtomicBoolean(false)
-    private val shouldReconnect = AtomicBoolean(true)
-    private var reconnectTask: ScheduledFuture<*>? = null
-    private var reconnectAttemptCount = 0
 
+    @Synchronized
     fun connect() {
-        if (isConnected.get()) return
-        shouldReconnect.set(true)
-        reconnectAttemptCount = 0
-        doConnect()
-    }
-
-    private fun doConnect() {
-        // A disconnect can race a scheduled reconnect: without this check the new call would be
-        // assigned after disconnect() cancelled the previous one, leaving a stream nobody owns.
-        if (!shouldReconnect.get()) return
-        reconnectAttemptCount++
+        if (call != null) return
         val encodedPath = java.net.URLEncoder.encode(projectPath, "UTF-8")
         val url = "$baseUrl/api/event?directory=$encodedPath"
 
-        logger.info("[SSE] Connecting to $url (attempt #$reconnectAttemptCount)...")
+        logger.info("[SSE] Connecting")
         val request = Request.Builder()
             .url(url)
             .header("Accept", "text/event-stream")
@@ -157,34 +141,29 @@ class SseEventListener(
         call = client.newCall(request)
         call?.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                isConnected.set(false)
-                logger.warn("[SSE] Connection failure: ${e.message} (attempt #$reconnectAttemptCount)")
+                if (call.isCanceled()) return
+                logger.warn("[SSE] Connection failure")
                 onError(e)
                 onDisconnected()
-                if (shouldReconnect.get()) scheduleReconnect()
             }
 
             override fun onResponse(call: Call, response: Response) {
                 response.use {
                     // Cancellation may happen while the handshake is in flight.
-                    if (call.isCanceled() || !shouldReconnect.get()) return
-                    if (!response.isSuccessful) {
-                        isConnected.set(false)
-                        val body = try { response.peekBody(1024).string() } catch (_: Exception) { "no body" }
-                        logger.warn("[SSE] Handshake failed: HTTP ${response.code} (attempt #$reconnectAttemptCount). Response: $body")
+                    if (call.isCanceled()) return
+                    val media = response.body?.contentType()
+                    if (response.code != 200 || media?.type != "text" || media.subtype != "event-stream") {
+                        logger.warn("[SSE] Handshake failed: HTTP ${response.code}")
                         onError(handshakeError(response.code))
                         onDisconnected()
-                        if (shouldReconnect.get()) scheduleReconnect()
                         return
                     }
 
-                    isConnected.set(true)
-                    reconnectAttemptCount = 0
                     try {
                         onConnected()
                         logger.info("[SSE] Connection established")
                         val source = response.body?.source() ?: return
-                        while (!call.isCanceled() && shouldReconnect.get() && !source.exhausted()) {
+                        while (!call.isCanceled() && !source.exhausted()) {
                             val line = source.readUtf8Line() ?: break
                             if (line.startsWith("data:")) {
                                 val json = line.substring(5).trim()
@@ -192,14 +171,9 @@ class SseEventListener(
                             }
                         }
                     } catch (e: Exception) {
-                        if (!call.isCanceled()) logger.warn("[SSE] Stream interrupted: ${e.message}")
+                        if (!call.isCanceled()) logger.warn("[SSE] Stream interrupted")
                     } finally {
-                        isConnected.set(false)
                         onDisconnected()
-                        if (shouldReconnect.get() && !call.isCanceled()) {
-                            logger.info("[SSE] Connection lost. Scheduling reconnect.")
-                            scheduleReconnect()
-                        }
                     }
                 }
             }
@@ -208,7 +182,6 @@ class SseEventListener(
 
     private fun parseAndDispatchEvent(json: String) {
         try {
-            logger.debug("[SSE-Raw] $json")
             // Parse once: the scope check and the decoder used to parse the same frame separately.
             val frame = parseFrame(json)
             if (!isScopedTo(frame, projectPath)) {
@@ -218,7 +191,7 @@ class SseEventListener(
             val event = decodeFrame(frame)
             if (event != null) onEvent(event)
         } catch (e: Exception) {
-            logger.debug("[SSE] Parse error: ${e.message}. JSON: $json")
+            logger.debug("[SSE] Parse error")
         }
     }
 
@@ -230,18 +203,9 @@ class SseEventListener(
         if (statusCode == 401 || statusCode == 403) SseAuthException(statusCode)
         else IOException("SSE failed: $statusCode")
 
-    private fun scheduleReconnect() {
-        if (!shouldReconnect.get()) return
-        reconnectTask?.cancel(false)
-        reconnectTask = AppExecutorUtil.getAppScheduledExecutorService().schedule({
-            if (shouldReconnect.get()) doConnect()
-        }, SSE_RECONNECT_DELAY_MS, TimeUnit.MILLISECONDS)
-    }
-
+    @Synchronized
     fun disconnect() {
-        shouldReconnect.set(false)
-        reconnectTask?.cancel(true)
         call?.cancel()
-        isConnected.set(false)
+        call = null
     }
 }

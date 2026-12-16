@@ -2,15 +2,12 @@ package com.zhucanle.opencodev2.ide.integration
 
 import com.zhucanle.opencodev2.ide.OpenCodeService
 import com.zhucanle.opencodev2.ide.api.OpenCodeApiClient
-import com.zhucanle.opencodev2.ide.diff.DiffViewerService
-import com.zhucanle.opencodev2.ide.session.SessionManager
 import com.zhucanle.opencodev2.ide.util.PortFinder
 import com.intellij.openapi.components.service
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Integration test against a real `opencode serve` process.
@@ -130,42 +127,16 @@ class RealServerIntegrationTest : BasePlatformTestCase() {
         )
 
         val service = project.service<OpenCodeService>()
-        val sm = project.service<SessionManager>()
-        val dvs = project.service<DiffViewerService>()
-        service.setTestDeps(sm, dvs, client)
-
-        // Exercise the plugin's own credential wiring rather than a hand-built client: let the
-        // service construct its API client through the real connect path (initializeApiClient), so
-        // a regression that leaves `username` null while a password is present is caught here.
-        val initializeApiClient = OpenCodeService::class.java.getDeclaredMethod(
-            "initializeApiClient",
-            String::class.java,
-            Int::class.javaPrimitiveType,
-            String::class.java
+        service.processConnectionChoice(
+            com.zhucanle.opencodev2.ide.ui.OpenCodeConnectDialog.ConnectionInfo(
+                false, "127.0.0.1", port, password, false
+            )
         )
-        initializeApiClient.isAccessible = true
-        initializeApiClient.invoke(service, "127.0.0.1", port, password)
-
-        val usernameField = OpenCodeService::class.java.getDeclaredField("username")
-        usernameField.isAccessible = true
-        assertEquals(
-            "the plugin must authenticate as the opencode Basic-auth user once a password is known",
-            "opencode",
-            usernameField.get(service)
-        )
-
-        println("Connecting plugin to real server on port $port...")
-        val connectMethod = OpenCodeService::class.java.getDeclaredMethod("connectToSse")
-        connectMethod.isAccessible = true
-        connectMethod.invoke(service)
-
-        val connectedField = OpenCodeService::class.java.getDeclaredField("isConnected")
-        connectedField.isAccessible = true
 
         var connected = false
         val start = System.currentTimeMillis()
         while (System.currentTimeMillis() - start < 5000) {
-            if ((connectedField.get(service) as AtomicBoolean).get()) {
+            if (service.connected) {
                 connected = true
                 break
             }

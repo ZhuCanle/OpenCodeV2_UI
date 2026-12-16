@@ -3,6 +3,9 @@ package com.zhucanle.opencodev2.ide.ui
 import com.intellij.credentialStore.CredentialAttributes
 import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.ide.util.PropertiesComponent
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.project.Project
@@ -12,7 +15,10 @@ import com.intellij.openapi.ui.DialogWrapper
 import com.intellij.openapi.ui.ValidationInfo
 import com.intellij.ui.components.JBPasswordField
 import com.intellij.ui.components.JBTextField
+import com.intellij.ui.DocumentAdapter
+import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.ui.FormBuilder
+import javax.swing.event.DocumentEvent
 import java.util.Base64
 import javax.swing.ButtonGroup
 import javax.swing.JCheckBox
@@ -40,9 +46,14 @@ class OpenCodeConnectDialog(
         val password: String?,
         val useWebInterface: Boolean,
         val customBasePath: String? = null
-    )
+    ) {
+        override fun toString() = "ConnectionInfo(local=$local, web=$useWebInterface)"
+    }
 
     private val props = PropertiesComponent.getInstance()
+    private val projectProps = PropertiesComponent.getInstance(project)
+    private var revision = 0L
+    private var closed = false
 
     private val localRadio = JRadioButton("Local service")
     private val remoteRadio = JRadioButton("Remote server")
@@ -74,6 +85,7 @@ class OpenCodeConnectDialog(
         setOKButtonText("Connect")
         setCancelButtonText("Cancel")
         init()
+        Disposer.register(disposable) { closed = true }
     }
 
     override fun createCenterPanel(): JComponent {
@@ -87,14 +99,20 @@ class OpenCodeConnectDialog(
 
         // The address is restored so a remote host does not have to be typed again. The password
         // lives in the IDE credential store, never in options/*.xml, and the field masks it.
-        addressField.text = props.getValue(PROP_LAST_ADDRESS, "").ifBlank { "$DEFAULT_HOSTNAME:$DEFAULT_PORT" }
+        addressField.text = props.getValue(PROP_LAST_ADDRESS, props.getValue(LEGACY_ADDRESS, ""))
+            .ifBlank { "$DEFAULT_HOSTNAME:$DEFAULT_PORT" }
         addressField.emptyText.text = "hostname:port (e.g. 10.0.0.5:49374)"
         addressField.toolTipText = "Format: hostname:port (e.g., 127.0.0.1:4096)"
 
-        val savedPassword = loadSavedPassword() ?: migrateLegacyPassword(props)
-        if (!savedPassword.isNullOrBlank()) {
-            passwordField.text = savedPassword
-        }
+        addressField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) = refreshPassword()
+        })
+        passwordField.document.addDocumentListener(object : DocumentAdapter() {
+            override fun textChanged(e: DocumentEvent) {
+                revision++
+            }
+        })
+        refreshPassword()
         passwordField.emptyText.text = "Password printed by `opencode serve`"
         passwordField.toolTipText = "Password printed by `opencode serve`. Ignored for local sessions, " +
             "which discover their credentials automatically."
@@ -103,7 +121,7 @@ class OpenCodeConnectDialog(
             .mapNotNull { it.guessModuleDir()?.path }
             .sorted()
             .forEach { basePathField.addItem(it) }
-        val savedPath = props.getValue(PROP_CUSTOM_BASE_PATH, "")
+        val savedPath = projectProps.getValue(PROP_CUSTOM_BASE_PATH, "")
         if (savedPath.isNotBlank()) {
             basePathField.item = savedPath
         } else {
@@ -138,6 +156,7 @@ class OpenCodeConnectDialog(
     }
 
     private fun onModeChanged() {
+        refreshPassword()
         val remote = remoteRadio.isSelected
         remotePanel.isVisible = remote
         resizeToContent()
@@ -174,17 +193,61 @@ class OpenCodeConnectDialog(
         return ValidationInfo(problem.message, component)
     }
 
+    private fun refreshPassword() {
+        passwordField.text = ""
+        val request = ++revision
+        if (!remoteRadio.isSelected) return
+        val key = endpointKey(addressField.text) ?: return
+        val legacyKey = props.getValue(LEGACY_ADDRESS)?.let(::endpointKey)
+        val modality = ModalityState.stateForComponent(addressField)
+        credentialQueue.execute {
+            val value = try {
+                passwords.load(key, legacyKey, props.getValue(PROP_LEGACY_PASSWORD)) {
+                    props.unsetValue(PROP_LEGACY_PASSWORD)
+                }
+            } catch (_: Exception) {
+                logger.warn("Could not read the saved OpenCode password")
+                null
+            } ?: return@execute
+            ApplicationManager.getApplication().invokeLater({
+                if (!closed && !project.isDisposed && revision == request &&
+                    remoteRadio.isSelected && endpointKey(addressField.text) == key) {
+                    passwordField.text = value
+                }
+            }, modality)
+        }
+    }
+
+    private fun selectedPath() = (basePathField.editor.item as? String)?.trim()?.ifBlank { null }
+
     override fun doOKAction() {
+        val path = selectedPath()
+        if (remoteRadio.isSelected || path == null) return acceptChoice(path)
+        isOKActionEnabled = false
+        val modality = ModalityState.stateForComponent(basePathField)
+        AppExecutorUtil.getAppExecutorService().execute {
+            val valid = isLocalDirectory(path)
+            ApplicationManager.getApplication().invokeLater({
+                if (closed || project.isDisposed) return@invokeLater
+                isOKActionEnabled = true
+                if (remoteRadio.isSelected || selectedPath() != path) return@invokeLater
+                if (valid) acceptChoice(path)
+                else setErrorText("Choose an existing absolute working directory.", basePathField)
+            }, modality)
+        }
+    }
+
+    private fun acceptChoice(newBasePath: String?) {
+        revision++
         val remote = remoteRadio.isSelected
         local = !remote
         useWebInterface = webInterfaceCheckBox.isSelected
 
-        val newBasePath = (basePathField.editor.item as? String)?.trim().orEmpty().ifBlank { null }
         customBasePath = newBasePath
         if (newBasePath.isNullOrBlank()) {
-            props.unsetValue(PROP_CUSTOM_BASE_PATH)
+            projectProps.unsetValue(PROP_CUSTOM_BASE_PATH)
         } else {
-            props.setValue(PROP_CUSTOM_BASE_PATH, newBasePath)
+            projectProps.setValue(PROP_CUSTOM_BASE_PATH, newBasePath)
         }
         props.setValue(PROP_USE_WEB, useWebInterface)
         props.setValue(PROP_CONNECTION_MODE, if (remote) MODE_REMOTE else MODE_LOCAL)
@@ -194,9 +257,18 @@ class OpenCodeConnectDialog(
             val parts = input.split(":")
             hostname = parts[0].trim()
             port = parts[1].trim().toInt()
-            password = passwordField.password.concatToString().trim().ifBlank { null }
-            props.setValue(PROP_LAST_ADDRESS, "$hostname:$port")
-            savePassword(password)
+            password = passwordField.password.concatToString().ifBlank { null }
+            val key = checkNotNull(endpointKey(input))
+            props.setValue(PROP_LAST_ADDRESS, key)
+            password?.let { value ->
+                credentialQueue.execute {
+                    try {
+                        passwords.save(key, value)
+                    } catch (_: Exception) {
+                        logger.warn("Could not store the OpenCode password")
+                    }
+                }
+            }
         }
         // A local session keeps the disabled defaults: discovery supplies endpoint and password.
 
@@ -212,7 +284,8 @@ class OpenCodeConnectDialog(
         /** Legacy location of the password: Base64 in the IDE options file. Migrated on first read. */
         private const val PROP_LEGACY_PASSWORD = "opencode.lastPassword"
 
-        private const val PROP_LAST_ADDRESS = "opencode.lastAddress"
+        private const val LEGACY_ADDRESS = "opencode.lastAddress"
+        private const val PROP_LAST_ADDRESS = "opencode.remoteAddress"
         private const val PROP_CUSTOM_BASE_PATH = "opencode.customBasePath"
         private const val PROP_USE_WEB = "opencode.useWebInterface"
         private const val PROP_CONNECTION_MODE = "opencode.connectionMode"
@@ -220,41 +293,19 @@ class OpenCodeConnectDialog(
         private const val MODE_LOCAL = "local"
         private const val MODE_REMOTE = "remote"
 
-        /** Credential-store entry holding the last remote server password. */
-        private val passwordAttributes = CredentialAttributes("OpenCodeV2/serverPassword")
+        private val credentialQueue = AppExecutorUtil.createBoundedApplicationPoolExecutor("OpenCode credentials", 1)
+        private val passwords = EndpointPasswords(
+            { PasswordSafe.instance.getPassword(CredentialAttributes(it)) },
+            { key, value -> PasswordSafe.instance.setPassword(CredentialAttributes(key), value) }
+        )
 
-        private fun loadSavedPassword(): String? = try {
-            PasswordSafe.instance.getPassword(passwordAttributes)
-        } catch (e: Exception) {
-            logger.warn("Could not read the saved OpenCode password", e)
-            null
-        }
+        internal fun isLocalDirectory(path: String): Boolean =
+            java.io.File(path).let { it.isAbsolute && it.isDirectory }
 
-        private fun savePassword(password: String?) {
-            try {
-                PasswordSafe.instance.setPassword(passwordAttributes, password)
-            } catch (e: Exception) {
-                logger.warn("Could not store the OpenCode password", e)
-            }
-        }
-
-        /**
-         * Moves a password saved by an older plugin version out of the options file.
-         *
-         * @return the migrated password, or null when there is nothing to migrate
-         */
-        private fun migrateLegacyPassword(props: PropertiesComponent): String? {
-            val legacy = props.getValue(PROP_LEGACY_PASSWORD, "")
-            if (legacy.isBlank()) return null
-            props.unsetValue(PROP_LEGACY_PASSWORD)
-            val decoded = try {
-                String(Base64.getDecoder().decode(legacy))
-            } catch (e: Exception) {
-                logger.warn("Could not decode the legacy OpenCode password", e)
-                return null
-            }
-            savePassword(decoded)
-            return decoded
+        private fun endpointKey(address: String): String? {
+            if (validateAddress(address) != null) return null
+            val (host, port) = address.split(':')
+            return "${host.trim().lowercase()}:${port.trim().toInt()}"
         }
 
         /**
@@ -297,6 +348,7 @@ class OpenCodeConnectDialog(
             if (hostname.isBlank()) {
                 return ValidationInfo("Hostname cannot be empty")
             }
+            if (!hostname.matches(Regex("[A-Za-z0-9._-]+"))) return ValidationInfo("Invalid hostname")
 
             val portNum = portStr.toIntOrNull()
             if (portNum == null || portNum < 1 || portNum > 65535) {
@@ -329,5 +381,26 @@ class OpenCodeConnectDialog(
                 null
             }
         }
+    }
+}
+
+/** The legacy address is never overwritten by a new connection, even when the keychain is locked. */
+internal class EndpointPasswords(
+    private val read: (String) -> String?,
+    private val write: (String, String?) -> Unit
+) {
+    private val legacy = "OpenCodeV2/serverPassword"
+
+    fun save(endpoint: String, value: String) = write("$legacy/$endpoint", value)
+
+    fun load(endpoint: String, knownAddress: String?, encoded: String?, migrated: () -> Unit = {}): String? {
+        read("$legacy/$endpoint")?.let { return it }
+        if (knownAddress != endpoint) return null
+        val password = read(legacy) ?: encoded?.let { String(Base64.getDecoder().decode(it), Charsets.UTF_8) }
+            ?: return null
+        save(endpoint, password)
+        write(legacy, null)
+        migrated()
+        return password
     }
 }
