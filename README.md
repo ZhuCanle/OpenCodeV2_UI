@@ -234,7 +234,8 @@ uses the default WSL distribution only with the flag above. Check the preflight 
 claiming full coverage. The temporary `.cmd` checks discovery, `--continue` and a Unicode
 working directory. For a live check, select each shell in **Settings → Tools → Terminal**,
 open a fresh local tab and compare its port with `opencode service status` from the Windows CLI.
-Confirm that a selection from the chosen workspace opens the intended file.
+Send an editor selection with **Add to Terminal** and check that the inserted reference
+contains the expected workspace-relative path and line range.
 
 ## Troubleshooting
 
