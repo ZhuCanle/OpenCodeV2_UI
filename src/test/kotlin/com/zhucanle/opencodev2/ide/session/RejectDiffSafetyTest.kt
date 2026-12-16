@@ -12,6 +12,7 @@ import com.zhucanle.opencodev2.ide.api.models.DiffEntry
 import com.zhucanle.opencodev2.ide.api.models.FileDiff
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.TimeUnit
 
 class RejectDiffSafetyTest : BasePlatformTestCase() {
     private lateinit var manager: SessionManager
@@ -21,6 +22,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         super.setUp()
         manager = SessionManager(project)
         directory = Files.createTempDirectory("reject-safety").toFile().canonicalFile
+        manager.activeBasePath = directory.path
         com.intellij.openapi.vfs.newvfs.impl.VfsRootAccess.allowRootAccess(testRootDisposable, directory.path)
     }
 
@@ -128,16 +130,112 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         assertFalse(File(path).exists())
     }
 
+    private fun git(vararg args: String): String {
+        val process = ProcessBuilder("git", *args).directory(directory).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readText()
+        assertEquals(output, 0, process.waitFor())
+        return output.trimEnd()
+    }
+
+    private fun pending(name: String, status: String): DiffEntry {
+        val snapshot = TurnSnapshot(1, setOf(name), setOf(name), emptySet(), emptySet(), null,
+            capturedBeforeContent = mapOf(name to "original"))
+        return manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 1, status)), snapshot).single()
+    }
+
+    private fun accept(entry: DiffEntry): Boolean {
+        var accepted: Boolean? = null
+        manager.acceptDiff(entry) { accepted = it }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (accepted == null && System.nanoTime() < deadline) {
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            Thread.sleep(10)
+        }
+        return checkNotNull(accepted)
+    }
+
+    fun testAcceptStagesOnlyLiteralDashA() {
+        git("init")
+        createFile("-A", "AI edit")
+        createFile("unrelated", "user edit")
+        assertTrue(accept(pending("-A", "modified")))
+        assertEquals("-A", git("diff", "--cached", "--name-only"))
+    }
+
+    fun testIndexLockKeepsDeletionPending() {
+        git("init")
+        val file = File(directory, "removed.txt").apply { writeText("original") }
+        git("add", "--", file.name)
+        assertTrue(file.delete())
+        val entry = pending(file.name, "deleted")
+        assertTrue(File(directory, ".git/index.lock").createNewFile())
+        assertFalse(accept(entry))
+        assertSame(entry, manager.getDiffForFile(file.name))
+        assertEquals(file.name, git("ls-files"))
+        assertTrue(File(directory, ".git/index.lock").delete())
+        assertTrue(accept(entry))
+        assertEquals("", git("ls-files"))
+        assertNull(manager.getDiffForFile(file.name))
+    }
+
+    fun testAcceptUsesExactNameIncludingLeadingSpace() {
+        git("init")
+        createFile(" file.txt", "AI edit")
+        createFile("file.txt", "AI edit")
+        assertTrue(accept(pending(" file.txt", "modified")))
+        assertEquals(" file.txt", git("diff", "--cached", "--name-only"))
+    }
+
+    fun testTimeoutStopsGitFilter() {
+        if (File.separatorChar == '\\') return
+        git("init")
+        git("config", "filter.slow.clean", "echo $$ > filter.pid; exec sleep 20")
+        createFile(".gitattributes", "slow.txt filter=slow\n")
+        createFile("slow.txt", "AI edit")
+        val entry = pending("slow.txt", "modified")
+        try {
+            assertFalse(accept(entry))
+            assertSame(entry, manager.getDiffForFile(entry.file))
+        } finally {
+            val pid = File(directory, "filter.pid").readText().trim().toLong()
+            val child = ProcessHandle.of(pid).orElse(null)
+            if (child != null && child.isAlive) {
+                child.destroyForcibly()
+                fail("Git filter survived the staging timeout")
+            }
+        }
+        assertFalse(File(directory, ".git/index.lock").exists())
+        assertEquals("", git("ls-files"))
+    }
+
+    fun testRejectRechecksRedirectedParentInsideWriteAction() {
+        if (File.separatorChar == '\\') return
+        val root = File(directory, "workspace").apply { mkdir() }
+        manager.activeBasePath = root.path
+        val parent = File(root, "sub").apply { mkdir() }
+        val external = File(directory, "outside").apply { mkdir() }
+        val path = File(parent, "deleted.txt").path
+        val entry = DiffEntry(path, FileDiff(path, "", 0, 1, "deleted"), resolvedBefore = "original")
+        var result: Boolean? = null
+        manager.rejectDiff(entry) { result = it }
+        assertTrue(parent.delete())
+        Files.createSymbolicLink(parent.toPath(), external.toPath())
+        try {
+            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            assertFalse(File(external, "deleted.txt").exists())
+            assertEquals(false, result)
+        } finally {
+            Files.delete(parent.toPath())
+        }
+    }
+
     fun testAcceptRefusesAReplacedSnapshot() = checkAcceptRefusesLaterEdit(replaceSnapshot = true)
 
     fun testAcceptRefusesLaterDiskEditsEvenBeforeSnapshotReplacement() =
         checkAcceptRefusesLaterEdit(replaceSnapshot = false)
 
     private fun checkAcceptRefusesLaterEdit(replaceSnapshot: Boolean) {
-        val init = ProcessBuilder("git", "init").directory(directory).redirectErrorStream(true).start()
-        init.inputStream.readBytes()
-        assertEquals(0, init.waitFor())
-        manager.activeBasePath = directory.path
+        git("init")
         val file = createFile("changed.txt", "first turn")
         val snapshot = TurnSnapshot(1, setOf("changed.txt"), setOf("changed.txt"), emptySet(),
             emptySet(), null, capturedBeforeContent = mapOf("changed.txt" to "original"))
@@ -145,17 +243,8 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         val old = manager.getProcessedDiffs(listOf(diff), snapshot).single()
         File(file.path).writeText("second turn")
         val latest = if (replaceSnapshot) manager.getProcessedDiffs(listOf(diff), snapshot).single() else old
-        var accepted: Boolean? = null
-        manager.acceptDiff(old) { accepted = it }
-        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
-        while (accepted == null && System.nanoTime() < deadline) {
-            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
-            Thread.sleep(10)
-        }
-        assertEquals(false, accepted)
+        assertFalse(accept(old))
         assertSame(latest, manager.getDiffForFile("changed.txt"))
-        val staged = ProcessBuilder("git", "diff", "--cached", "--name-only").directory(directory).start()
-        assertEquals("", staged.inputStream.bufferedReader().readText())
-        assertEquals(0, staged.waitFor())
+        assertEquals("", git("diff", "--cached", "--name-only"))
     }
 }

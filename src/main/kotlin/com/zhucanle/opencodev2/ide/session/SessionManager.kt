@@ -3,10 +3,7 @@ package com.zhucanle.opencodev2.ide.session
 import com.zhucanle.opencodev2.ide.api.models.DiffEntry
 import com.zhucanle.opencodev2.ide.api.models.FileDiff
 import com.zhucanle.opencodev2.ide.util.PathUtil
-import java.io.File
 
-import com.intellij.execution.configurations.GeneralCommandLine
-import com.intellij.execution.process.OSProcessHandler
 import com.intellij.history.Label
 import com.intellij.history.LocalHistory
 import com.intellij.openapi.Disposable
@@ -30,6 +27,10 @@ import com.intellij.openapi.vfs.VirtualFileMoveEvent
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.util.concurrency.AppExecutorUtil
 import org.jetbrains.annotations.VisibleForTesting
+
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -1050,7 +1051,7 @@ open class SessionManager(private val project: Project) : Disposable {
      *         (a deleted file therefore reports an empty "after").
      */
     private fun deriveAfter(relativePath: String): String {
-        val absPath = PathUtil.resolveToSystemIndependentPath(currentBasePath(), relativePath) ?: return ""
+        val absPath = PathUtil.resolveLiteralPath(currentBasePath(), relativePath) ?: return ""
         val file = File(absPath)
         if (!file.exists() || !file.isFile) return ""
         return try {
@@ -1084,8 +1085,9 @@ open class SessionManager(private val project: Project) : Disposable {
             }
             var success = false
             try {
-                val absolutePath = PathUtil.resolveToSystemIndependentPath(basePath, path)
-                val file = absolutePath?.let { File(it) }
+                val absolutePath = PathUtil.resolveLiteralPath(basePath, path)
+                val target = absolutePath?.let { PathUtil.checkedPath(workspaceRoots(), it) }
+                val file = target?.toFile()
                 val matchesSnapshot = file != null && if (entry.diff.deleted) {
                     !file.exists()
                 } else {
@@ -1096,34 +1098,19 @@ open class SessionManager(private val project: Project) : Disposable {
                     onComplete?.let { cb -> ApplicationManager.getApplication().invokeLater { cb(false) } }
                     return@submit
                 }
-                val cmd = GeneralCommandLine("git", "add", path)
-                    .withWorkDirectory(basePath)
-                val handler = OSProcessHandler(cmd)
-                handler.startNotify()
-                val finished = handler.waitFor(5000)
-                val exitCode = handler.exitCode ?: -1
-                success = finished && exitCode == 0
-                
-                if (success) {
-                    logger.info("[SessionManager] Accepted: $path")
-                } else {
-                    // Special case: File deleted and likely untracked (git add fails with 128)
-                    // If the file is gone from disk, we can consider the "delete" accepted.
-                    val absPath = PathUtil.resolveToSystemIndependentPath(basePath, path)
-                    if (exitCode == 128 && absPath != null && !File(absPath).exists()) {
-                        logger.info("[SessionManager] Git add failed (128) but file is deleted. Treating as success.")
-                        success = true // Mark as success for callback
-                    } else {
-                        logger.warn("[SessionManager] Git add failed: exitCode=$exitCode")
-                    }
+                val root = generateSequence(file.parentFile) { it.parentFile }.firstOrNull { File(it, ".git").exists() }
+                if (root != null && isCurrentScope(version) && pendingDiffs[path] === entry &&
+                    PathUtil.checkedPath(workspaceRoots(), absolutePath) == target) {
+                    success = GitStageService().stage(root, file.relativeTo(root).invariantSeparatorsPath)
                 }
+                if (!success) logger.warn("[SessionManager] Could not stage: $path")
             } catch (e: Exception) {
-                logger.error("[SessionManager] Accept failed: $path", e)
+                logger.warn("[SessionManager] Accept failed: $path", e)
             }
 
             synchronized(scopeLock) {
-                success = success && isCurrentScope(version)
-                if (success) pendingDiffs.remove(path, entry)
+                success = success && isCurrentScope(version) && pendingDiffs[path] === entry &&
+                    pendingDiffs.remove(path, entry)
             }
 
             onComplete?.let { cb ->
@@ -1137,9 +1124,10 @@ open class SessionManager(private val project: Project) : Disposable {
      */
     fun rejectDiff(entry: DiffEntry, onComplete: ((Boolean) -> Unit)? = null) {
         val path = entry.file
-        val absPath = PathUtil.resolveToSystemIndependentPath(currentBasePath(), path)
+        val absPath = PathUtil.resolveLiteralPath(currentBasePath(), path)
         
-        if (absPath == null) {
+        val target = absPath?.let { PathUtil.checkedPath(workspaceRoots(), it) }
+        if (target == null) {
             logger.warn("[SessionManager] Reject: cannot resolve path: $path")
             onComplete?.let { ApplicationManager.getApplication().invokeLater { it(false) } }
             return
@@ -1154,6 +1142,7 @@ open class SessionManager(private val project: Project) : Disposable {
             runWriteAction {
                 synchronized(scopeLock) {
                     try {
+                        if (PathUtil.checkedPath(workspaceRoots(), absPath) != target) return@runWriteAction
                         val vf = LocalFileSystem.getInstance().refreshAndFindFileByPath(absPath)
 
                         // Compare both disk and unsaved editor state inside the write action.
@@ -1171,6 +1160,7 @@ open class SessionManager(private val project: Project) : Disposable {
                             return@runWriteAction
                         }
 
+                        if (PathUtil.checkedPath(workspaceRoots(), absPath) != target) return@runWriteAction
                         when {
                             vf != null && entry.isNewFile -> {
                                 vf.delete(this@SessionManager)
@@ -1187,10 +1177,8 @@ open class SessionManager(private val project: Project) : Disposable {
                                 }
                             }
                             entry.resolvedBefore != null && !entry.isNewFile -> {
-                                val file = File(absPath)
-                                file.parentFile?.mkdirs()
-                                file.writeText(beforeContent)
-                                LocalFileSystem.getInstance().refreshAndFindFileByIoFile(file)
+                                Files.writeString(target, beforeContent, CREATE_NEW)
+                                LocalFileSystem.getInstance().refreshAndFindFileByIoFile(target.toFile())
                                 success = true
                                 logger.info("[SessionManager] Rejected (recreated): $path")
                             }

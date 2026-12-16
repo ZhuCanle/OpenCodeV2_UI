@@ -3,9 +3,36 @@ package com.zhucanle.opencodev2.ide.util
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.io.FileUtil
 
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
 import java.nio.file.Paths
 
 object PathUtil {
+    /** Only a regular file or a missing leaf under an existing, unredirected parent is writable. */
+    fun checkedPath(roots: List<String>, path: String): Path? {
+        if (path.isBlank()) return null
+        val input = runCatching { Paths.get(path) }.getOrNull() ?: return null
+        for (base in roots) {
+            val root = runCatching { Paths.get(base).normalize() }.getOrNull() ?: continue
+            if (!root.isAbsolute) continue
+            val target = root.resolve(input).normalize()
+            if (target == root || !target.startsWith(root)) continue
+            val checked = runCatching {
+                val expected = root.toRealPath().resolve(root.relativize(target))
+                val parent = target.parent.toRealPath()
+                if (parent != expected.parent || !Files.isDirectory(parent)) return@runCatching null
+                when {
+                    Files.notExists(expected, NOFOLLOW_LINKS) -> expected
+                    Files.isRegularFile(expected, NOFOLLOW_LINKS) && expected.toRealPath() == expected -> expected
+                    else -> null
+                }
+            }.getOrNull()
+            if (checked != null) return checked
+        }
+        return null
+    }
+
     fun toSystemIndependentPath(path: String): String {
         return FileUtil.toSystemIndependentName(path)
     }
@@ -99,7 +126,13 @@ object PathUtil {
             raw = raw.substring(1, raw.length - 1)
         }
 
-        val normalizedInput = FileUtil.toSystemIndependentName(raw)
+        return resolveLiteralPath(basePath, raw)
+    }
+
+    /** Review entries already contain file names, not quoted command-line arguments. */
+    internal fun resolveLiteralPath(basePath: String?, filePath: String): String? {
+        if (filePath.isEmpty()) return null
+        val normalizedInput = FileUtil.toSystemIndependentName(filePath)
         return try {
             val path = Paths.get(normalizedInput)
             val resolved = when {
