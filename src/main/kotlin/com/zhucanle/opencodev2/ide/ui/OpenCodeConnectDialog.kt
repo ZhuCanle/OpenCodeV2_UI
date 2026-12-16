@@ -199,7 +199,6 @@ class OpenCodeConnectDialog(
         if (!remoteRadio.isSelected) return
         val key = endpointKey(addressField.text) ?: return
         val legacyKey = props.getValue(LEGACY_ADDRESS)?.let(::endpointKey)
-        val modality = ModalityState.stateForComponent(addressField)
         credentialQueue.execute {
             val value = try {
                 passwords.load(key, legacyKey, props.getValue(PROP_LEGACY_PASSWORD)) {
@@ -209,12 +208,14 @@ class OpenCodeConnectDialog(
                 logger.warn("Could not read the saved OpenCode password")
                 null
             } ?: return@execute
+            // The initial lookup starts before showAndGet enters its modal loop. This
+            // callback only updates Swing state, so it may run inside that loop.
             ApplicationManager.getApplication().invokeLater({
                 if (!closed && !project.isDisposed && revision == request &&
                     remoteRadio.isSelected && endpointKey(addressField.text) == key) {
                     passwordField.text = value
                 }
-            }, modality)
+            }, ModalityState.any())
         }
     }
 

@@ -484,6 +484,16 @@ class OpenCodeService internal constructor(
                 )
             }
 
+            override fun initialFailure(status: Int?) {
+                val detail = status?.let { " (HTTP $it)" }.orEmpty()
+                sendNotification(
+                    "OpenCode Connection Failed",
+                    "Could not connect to the remote server$detail. Check the address and network. Retrying automatically.",
+                    NotificationType.WARNING,
+                    whileDisconnected = true
+                )
+            }
+
             override fun recover(action: ReconnectPolicy.Action) {
                 val lastStream = connections.successfulStreams
                 when (action) {
@@ -492,7 +502,7 @@ class OpenCodeService internal constructor(
                     ReconnectPolicy.Action.ASK_USER -> connections.ui(context) {
                         if (connected || lastStream != connections.successfulStreams) return@ui
                         val choice = Messages.showYesNoCancelDialog(
-                            project, "Connection lost. Reconnect?", "OpenCode", "Reconnect", "New", "Cancel",
+                            project, "Unable to connect. Retry now?", "OpenCode", "Retry", "New", "Cancel",
                             Messages.getWarningIcon()
                         )
                         if (connected || !connections.valid(context) || lastStream != connections.successfulStreams) return@ui
@@ -520,12 +530,15 @@ class OpenCodeService internal constructor(
         title: String,
         content: String,
         type: NotificationType = NotificationType.INFORMATION,
-        replacePrevious: Boolean = false
+        replacePrevious: Boolean = false,
+        whileDisconnected: Boolean = false
     ) {
         val time = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
         val message = "[$time] $content"
         val context = connections.current
+        val stream = connections.successfulStreams
         connections.ui(context) {
+            if (whileDisconnected && (connected || stream != connections.successfulStreams)) return@ui
             if (replacePrevious) lastIdleNotification?.expire()
             val notification = NotificationGroupManager.getInstance()
                 .getNotificationGroup("OpenCodeV2")

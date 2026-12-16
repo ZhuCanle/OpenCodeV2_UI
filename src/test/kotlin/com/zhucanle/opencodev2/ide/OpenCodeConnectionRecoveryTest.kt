@@ -2,7 +2,11 @@ package com.zhucanle.opencodev2.ide
 
 import com.zhucanle.opencodev2.ide.connection.ConnectionAdapters
 import com.intellij.history.Label
+import com.intellij.notification.Notification
+import com.intellij.notification.NotificationType
+import com.intellij.notification.Notifications
 import com.intellij.openapi.util.Disposer
+import com.intellij.testFramework.LoggedErrorProcessor
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.zhucanle.opencodev2.ide.api.OpenCodeApiClient
 import com.zhucanle.opencodev2.ide.api.models.FileDiff
@@ -90,12 +94,90 @@ class OpenCodeConnectionRecoveryTest : BasePlatformTestCase() {
         assertEquals(listOf("info", "session", "event", "info", "session", "event"), server.requests.toList())
     }
 
+    fun testInitialRemoteServerFailureWarnsOnceThenOffersRecovery() {
+        val warnings = captureWarnings()
+        server.setSessions("{}", 500)
+        service.processConnectionChoice(ConnectionInfo(false, "127.0.0.1", server.activePort, "pw", false))
+        retries.remove().run()
+        assertFalse(service.connected)
+        assertEquals("The first failure must be visible", 1, notifications.size)
+        notifications.remove().run()
+        assertTrue(warnings.single().contains("HTTP 500"))
+        repeat(4) { retries.remove().run() }
+        assertEmpty("Retries must not spam notifications", notifications)
+        retries.remove().run()
+        assertEquals("Repeated failures must offer recovery", 1, notifications.size)
+        service.disconnectAndReset()
+        notifications.forEach { it.run() }
+        retries.remove().run()
+        assertEquals(6, server.requests.count { it == "info" })
+    }
+
+    fun testInitialNetworkFailureWarnsWithoutReportingBadCredentials() {
+        val warnings = captureWarnings()
+        val closedPort = java.net.ServerSocket(0).use { it.localPort }
+        service.processConnectionChoice(ConnectionInfo(false, "127.0.0.1", closedPort, "pw", false))
+        retries.remove().run()
+        assertFalse(service.connected)
+        notifications.remove().run()
+        assertTrue(warnings.single().contains("Retrying automatically"))
+        assertEquals(1, retries.size)
+    }
+
+    fun testSuccessfulRetrySuppressesQueuedInitialFailure() {
+        val warnings = captureWarnings()
+        server.setSessions("{}", 503)
+        service.processConnectionChoice(ConnectionInfo(false, "127.0.0.1", server.activePort, "pw", false))
+        retries.remove().run()
+        val delayedWarning = notifications.remove()
+        server.setSessions("""{"data":[]}""")
+        retries.remove().run()
+        awaitConnection()
+        delayedWarning.run()
+        assertEmpty(warnings)
+    }
+
+    private fun captureWarnings(): List<String> {
+        val warnings = mutableListOf<String>()
+        project.messageBus.connect(testRootDisposable).subscribe(Notifications.TOPIC, object : Notifications {
+            override fun notify(notification: Notification) {
+                if (notification.groupId == "OpenCodeV2" && notification.type == NotificationType.WARNING) {
+                    warnings.add(notification.content)
+                    notification.expire()
+                }
+            }
+        })
+        return warnings
+    }
+
+    fun testDiscoveryJobFailureIsLoggedWithoutSensitiveDetails() {
+        val warnings = mutableListOf<String>()
+        val instance = OpenCodeService(project, ConnectionAdapters(
+            schedule = { _, task -> retries.add(task) },
+            binary = { "cli" },
+            discover = { throw IllegalStateException("sensitive fixture") }
+        ), manager)
+        try {
+            instance.processConnectionChoice(ConnectionInfo(true, "", 0, null, false))
+            LoggedErrorProcessor.executeWith<RuntimeException>(object : LoggedErrorProcessor() {
+                override fun processWarn(category: String, message: String, t: Throwable?): Boolean {
+                    warnings.add("$message $t")
+                    return false
+                }
+            }) { retries.remove().run() }
+            assertTrue(warnings.any { "IllegalStateException" in it })
+            assertFalse(warnings.any { "sensitive fixture" in it })
+        } finally {
+            Disposer.dispose(instance)
+        }
+    }
+
     fun testSuccessfulHttpWithJsonInsteadOfEventStreamIsNotConnected() {
         server.handshakeStatus = 202
         service.processConnectionChoice(ConnectionInfo(false, "127.0.0.1", server.activePort, "pw", false))
         retries.remove().run()
         assertNotNull(retries.poll(3, java.util.concurrent.TimeUnit.SECONDS))
-        assertEmpty(notifications)
+        assertEquals("An invalid event stream must report the failure", 1, notifications.size)
         assertFalse(service.connected)
     }
 

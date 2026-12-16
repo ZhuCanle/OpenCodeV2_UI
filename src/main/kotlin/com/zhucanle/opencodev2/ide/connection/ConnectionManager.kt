@@ -7,6 +7,11 @@ import com.zhucanle.opencodev2.ide.api.models.OpenCodeEvent
 import com.zhucanle.opencodev2.ide.util.ReconnectPolicy
 import com.zhucanle.opencodev2.ide.util.ServiceEndpoint
 
+import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.progress.ProcessCanceledException
+
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 
 /** UI transitions run on the EDT. Only publication and stream callbacks serialize with invalidation;
@@ -25,6 +30,7 @@ internal class ConnectionManager(
     private val policy = ReconnectPolicy()
     private var everConnected = false
     private var authReported = false
+    private var initialFailureReported = false
     @Volatile private var attempt = 0L
     @Volatile var successfulStreams = 0L
         private set
@@ -41,6 +47,7 @@ internal class ConnectionManager(
         connected = false
         everConnected = false
         authReported = false
+        initialFailureReported = false
         policy.reset()
         return current
     }
@@ -65,6 +72,17 @@ internal class ConnectionManager(
         val task = object : FutureTask<Unit>({ if (valid(context)) action() }, Unit) {
             override fun done() {
                 synchronized(jobs) { jobs.remove(this) }
+                if (isCancelled) return
+                try {
+                    get()
+                } catch (error: ExecutionException) {
+                    val cause = error.cause ?: error
+                    if (cause is CancellationException || cause is ProcessCanceledException) return
+                    // Exceptions from transports and CLI processes may contain credentials.
+                    logger.warn("OpenCode connection job failed: ${cause.javaClass.simpleName}")
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
             }
         }
         // TurnTracker can enqueue work while holding its barrier lock. It must not need
@@ -82,6 +100,7 @@ internal class ConnectionManager(
         fun opened()
         fun lost()
         fun rejected()
+        fun initialFailure(status: Int?)
         fun recover(action: ReconnectPolicy.Action)
     }
 
@@ -94,20 +113,26 @@ internal class ConnectionManager(
         fun publish(action: () -> Unit) = synchronized(this) {
             if (valid(context) && id == attempt) action()
         }
+        var rejected = false
         fun reject() {
+            rejected = true
             if (!authReported) {
                 authReported = true
                 events.rejected()
             }
         }
-        fun failed() {
+        fun failed(status: Int? = null) {
             val retryId = ++attempt
             listener = null
             if (connected) {
                 connected = false
                 events.lost()
             }
-            if (everConnected || context.local) {
+            if (!everConnected && !context.local && !rejected && !initialFailureReported) {
+                initialFailureReported = true
+                events.initialFailure(status)
+            }
+            if (everConnected || context.local || !rejected) {
                 events.recover(policy.onFailure(context.local, System.currentTimeMillis()))
             }
             worker(context, RETRY_INTERVAL_MS) {
@@ -141,13 +166,15 @@ internal class ConnectionManager(
             }
         } catch (error: Exception) {
             publish {
-                if (error is OpenCodeApiClient.HttpError && error.status in setOf(401, 403)) reject()
-                failed()
+                val status = (error as? OpenCodeApiClient.HttpError)?.status
+                if (status == 401 || status == 403) reject()
+                failed(status)
             }
         }
     }
 
     companion object {
+        private val logger = Logger.getInstance(ConnectionManager::class.java)
         private const val RETRY_INTERVAL_MS = 5_000L
     }
 }

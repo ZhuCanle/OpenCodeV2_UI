@@ -1,8 +1,12 @@
 package com.zhucanle.opencodev2.ide.ui
 
 import com.intellij.ide.util.PropertiesComponent
+import com.intellij.credentialStore.CredentialAttributes
+import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.impl.LaterInvocator
 import com.intellij.openapi.util.Disposer
+import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.awt.Component
 import java.awt.Container
@@ -17,6 +21,43 @@ import javax.swing.JRadioButton
  * for a free port before it opened, which is exactly the kind of blocking work that breaks here.
  */
 class ConnectDialogTest : BasePlatformTestCase() {
+    fun testSavedPasswordArrivesDuringFirstRemoteModal() = withSavedMode("remote") {
+        val props = PropertiesComponent.getInstance()
+        val key = "opencode.remoteAddress"
+        val previous = props.getValue(key)
+        val address = "modal-${java.util.UUID.randomUUID()}.example:4096"
+        val attributes = CredentialAttributes("OpenCodeV2/serverPassword/$address")
+        fun store(value: String?) {
+            ApplicationManager.getApplication().executeOnPooledThread(Runnable {
+                PasswordSafe.instance.setPassword(attributes, value)
+            }).get(5, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        try {
+            props.setValue(key, address)
+            store("modal-fixture")
+            val dialog = OpenCodeConnectDialog(project)
+            val panel = dialog.contentPane ?: invoke(dialog, "createCenterPanel") as JComponent
+            // Headless DialogWrapper has no native peer. Enter the IDE modal loop after
+            // construction, as showAndGet does, without rebuilding the panel or toggling mode.
+            LaterInvocator.enterModal(dialog)
+            try {
+                val field = panel.descendants().filterIsInstance<javax.swing.JPasswordField>().single()
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3)
+                while (field.password.isEmpty() && System.nanoTime() < deadline) {
+                    PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+                    Thread.sleep(10)
+                }
+                assertTrue("Saved password must arrive before closing", field.password.concatToString() == "modal-fixture")
+            } finally {
+                LaterInvocator.leaveModal(dialog)
+                Disposer.dispose(dialog.disposable)
+            }
+        } finally {
+            props.setValue(key, previous)
+            store(null)
+        }
+    }
+
     fun testCredentialMigrationOnlyMatchesKnownEndpointAndKeepsPasswordsSeparate() {
         val data = mutableMapOf("OpenCodeV2/serverPassword" to "old")
         val store = EndpointPasswords({ data[it] }, { key, value ->
