@@ -1,6 +1,6 @@
 package com.zhucanle.opencodev2.ide.terminal
 
-import com.zhucanle.opencodev2.ide.util.PathUtil
+import com.zhucanle.opencodev2.ide.util.WorkspacePaths
 
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
@@ -91,7 +91,7 @@ class OpenCodeTerminalLinkFilter private constructor(
     }
 
     private fun resolveFile(filePath: String): VirtualFile? {
-        val resolvedPath = PathUtil.resolveToSystemIndependentPath(baseDir ?: project.basePath, filePath)
+        val resolvedPath = (baseDir ?: project.basePath)?.let { WorkspacePaths(it).localLink(filePath) }
             ?: return null
         return LocalFileSystem.getInstance().findFileByPath(resolvedPath)
     }

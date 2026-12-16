@@ -1,5 +1,7 @@
 package com.zhucanle.opencodev2.ide.ui
 
+import com.zhucanle.opencodev2.ide.util.WorkspacePaths
+
 import com.intellij.credentialStore.CredentialAttributes
 import com.intellij.ide.passwordSafe.PasswordSafe
 import com.intellij.ide.util.PropertiesComponent
@@ -45,7 +47,8 @@ class OpenCodeConnectDialog(
         val port: Int,
         val password: String?,
         val useWebInterface: Boolean,
-        val customBasePath: String? = null
+        val customBasePath: String? = null,
+        val remoteRoot: String? = null
     ) {
         override fun toString() = "ConnectionInfo(local=$local, web=$useWebInterface)"
     }
@@ -59,6 +62,9 @@ class OpenCodeConnectDialog(
     private val remoteRadio = JRadioButton("Remote server")
 
     private val addressField = JBTextField()
+    private val remoteRootField = JBTextField().apply {
+        emptyText.text = "Absolute server path (defaults to the local path)"
+    }
     private val passwordField = JBPasswordField()
     private val basePathField = ComboBox<String>().apply {
         isEditable = true
@@ -135,6 +141,7 @@ class OpenCodeConnectDialog(
         remotePanel = FormBuilder.createFormBuilder()
             .addLabeledComponent("Server address:", addressField)
             .addLabeledComponent("Server password:", passwordField)
+            .addLabeledComponent("Remote workspace root:", remoteRootField)
             .panel
 
         remotePanel.isVisible = savedRemote
@@ -149,7 +156,7 @@ class OpenCodeConnectDialog(
             .addComponent(remoteRadio)
             .addComponent(remotePanel, 1)
             .addSeparator(10)
-            .addLabeledComponent("Custom base path:", basePathField)
+            .addLabeledComponent("Local working directory:", basePathField)
             .addComponent(webInterfaceCheckBox)
             .addComponentFillVertically(JPanel(), 0)
             .panel
@@ -186,6 +193,9 @@ class OpenCodeConnectDialog(
 
     override fun doValidate(): ValidationInfo? {
         if (!remoteRadio.isSelected) return null
+        if (remoteRootField.text.isNotBlank() && !WorkspacePaths.absolute(remoteRootField.text.trim())) {
+            return ValidationInfo("Enter an absolute server directory without . or .. segments.", remoteRootField)
+        }
         val problem = validateRemoteConnection(addressField.text, passwordField.password.concatToString())
             ?: return null
         // The address is checked first, so an address-only re-check identifies the offending field.
@@ -223,7 +233,7 @@ class OpenCodeConnectDialog(
 
     override fun doOKAction() {
         val path = selectedPath()
-        if (remoteRadio.isSelected || path == null) return acceptChoice(path)
+        if (path == null) return acceptChoice(path)
         isOKActionEnabled = false
         val modality = ModalityState.stateForComponent(basePathField)
         AppExecutorUtil.getAppExecutorService().execute {
@@ -231,7 +241,7 @@ class OpenCodeConnectDialog(
             ApplicationManager.getApplication().invokeLater({
                 if (closed || project.isDisposed) return@invokeLater
                 isOKActionEnabled = true
-                if (remoteRadio.isSelected || selectedPath() != path) return@invokeLater
+                if (selectedPath() != path || doValidate() != null) return@invokeLater
                 if (valid) acceptChoice(path)
                 else setErrorText("Choose an existing absolute working directory.", basePathField)
             }, modality)
@@ -376,7 +386,8 @@ class OpenCodeConnectDialog(
             return if (dialog.showAndGet()) {
                 ConnectionInfo(
                     dialog.local, dialog.hostname, dialog.port, dialog.password,
-                    dialog.useWebInterface, dialog.customBasePath
+                    dialog.useWebInterface, dialog.customBasePath,
+                    dialog.remoteRootField.text.trim().takeIf { !dialog.local && it.isNotEmpty() }
                 )
             } else {
                 null

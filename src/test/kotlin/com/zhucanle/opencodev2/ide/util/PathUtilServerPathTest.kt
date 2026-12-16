@@ -10,6 +10,44 @@ import org.junit.Test
  * rewritten to `\workspace` cannot be resolved by the server.
  */
 class PathUtilServerPathTest {
+    @Test
+    fun explicitMappingOnlyAcceptsDescendants() {
+        val paths = WorkspacePaths("D:\\中文 A&B", "/srv/repo")
+        assertEquals("src/Test.kt", paths.serviceFile("/srv/repo/src/Test.kt"))
+        assertEquals(null, paths.serviceFile("/srv/repo2/Test.kt"))
+        assertEquals(null, paths.serviceFile("/srv/repo/../other/Test.kt"))
+        assertEquals(null, paths.serviceFile("D:/中文 A&B/foo"))
+        assertEquals("/mnt/d/中文 A&B", paths.terminalRoot(OpenCodeCommand.Shell.WSL))
+        assertEquals("D:/中文 A&B/src/a", paths.localLink("/mnt/d/中文 A&B/src/a"))
+        assertEquals("D:/中文 A&B/src/a", paths.localLink("/cygdrive/d/中文 A&B/src/a"))
+        assertEquals("D:/中文 A&B/src/a", paths.localLink("/d/中文 A&B/src/a"))
+        for (root in listOf("//wsl.localhost/Ubuntu/home/u", "\\\\wsl$\\Ubuntu\\home\\u", "//server/share")) {
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                WorkspacePaths(root).terminalRoot(OpenCodeCommand.Shell.WSL)
+            }
+        }
+    }
+
+    @Test
+    fun localSseAllowsAliasesButRemoteSseDoesNotUseHostFilesystem() {
+        val real = java.nio.file.Files.createTempDirectory("service-path")
+        try {
+            val alias = real.resolve("sub/..").toString()
+            assertEquals(true, WorkspacePaths.sameServiceDirectory(alias, real.toString(), true))
+            assertEquals(false, WorkspacePaths.sameServiceDirectory(alias, real.toString(), false))
+        } finally {
+            java.nio.file.Files.delete(real)
+        }
+    }
+    @Test
+    fun serviceNamespaceDeterminesCase() {
+        fun matches(root: String, location: String) =
+            com.zhucanle.opencodev2.ide.api.SseEventListener.isScopedTo(
+                """{"location":{"directory":"$location"}}""", root)
+        assertEquals(true, matches("C:\\work", "c:/WORK/"))
+        assertEquals(true, matches("\\\\server\\share", "//SERVER/share"))
+        withWindowsHost { assertEquals(false, matches("/workspace", "/Workspace")) }
+    }
 
     private fun <T> withWindowsHost(body: () -> T): T {
         val original = System.getProperty("os.name")

@@ -197,10 +197,12 @@ open class OpenCodeApiClient(
         onEvent: (OpenCodeEvent) -> Unit,
         onError: (Throwable) -> Unit,
         onConnected: () -> Unit = {},
-        onDisconnected: () -> Unit = {}
+        onDisconnected: () -> Unit = {},
+        local: Boolean = false
     ): SseEventListener {
         val serverPath = PathUtil.toOpenCodeServerPath(directory)
-        return SseEventListener(baseUrl, serverPath, onEvent, onError, onConnected, onDisconnected, username, password)
+        return SseEventListener(baseUrl, serverPath, onEvent, onError, onConnected, onDisconnected, username, password,
+            local = local)
     }
 
     // ==================== Response envelope handling ====================

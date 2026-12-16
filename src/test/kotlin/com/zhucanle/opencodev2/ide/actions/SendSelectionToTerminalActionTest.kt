@@ -57,7 +57,7 @@ class SendSelectionToTerminalActionTest : BasePlatformTestCase() {
 
     fun testEditorSelectionSendsLineRangeReference() {
         val file = myFixture.configureByText("A.kt", "l1\nl2\nl3\n")
-        myFixture.editor.selectionModel.setSelection(0, 4)
+        myFixture.editor.selectionModel.setSelection(0, 6)
 
         val action = SendSelectionToTerminalAction()
         val dataContext = SimpleDataContext.builder()
@@ -73,6 +73,31 @@ class SendSelectionToTerminalActionTest : BasePlatformTestCase() {
         assertTrue("Selection payload should be an @-reference, was: $payload", payload.startsWith("@"))
         assertTrue("Selection payload should carry the file plus line range, was: $payload", payload.contains("A.kt#L1-2"))
         assertTrue("Payload should end with a space, was: $payload", payload.endsWith(" "))
+    }
+
+    fun testUsesActiveWorkingDirectory() {
+        val dir = myFixture.tempDirFixture.findOrCreateDir("custom")
+        val file = myFixture.tempDirFixture.createFile("custom/A B.kt")
+        val previous = service.sessionManager.activeBasePath
+        try {
+            service.sessionManager.activeBasePath = dir.path
+            val data = SimpleDataContext.builder().add(CommonDataKeys.PROJECT, project)
+                .add(CommonDataKeys.VIRTUAL_FILE_ARRAY, arrayOf(file)).build()
+            SendSelectionToTerminalAction().actionPerformed(AnActionEvent.createFromDataContext("place", null, data))
+            assertEquals("@\"A B.kt\" ", awaitPastedPayload())
+        } finally {
+            service.sessionManager.activeBasePath = previous
+        }
+    }
+
+    fun testDisabledWithoutTerminal() {
+        val file = myFixture.tempDirFixture.createFile("file.txt")
+        project.replaceService(OpenCodeService::class.java, OpenCodeService(project), testRootDisposable)
+        val data = SimpleDataContext.builder().add(CommonDataKeys.PROJECT, project)
+            .add(CommonDataKeys.VIRTUAL_FILE_ARRAY, arrayOf(file)).build()
+        val event = AnActionEvent.createFromDataContext("place", null, data)
+        SendSelectionToTerminalAction().update(event)
+        assertFalse(event.presentation.isEnabled)
     }
 
     /** The action schedules the paste via a short delayed retry loop, so pump events until it lands. */

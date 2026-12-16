@@ -20,7 +20,9 @@ internal class ConnectionContext(
     val local: Boolean,
     val web: Boolean,
     val directory: String?,
-    val endpoint: ServiceEndpoint?
+    val endpoint: ServiceEndpoint?,
+    val remoteRoot: String? = null,
+    val binary: String? = null
 )
 
 internal class ConnectionAdapters(

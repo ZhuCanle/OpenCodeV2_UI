@@ -4,6 +4,7 @@ import com.zhucanle.opencodev2.ide.api.models.DiffEntry
 import com.zhucanle.opencodev2.ide.api.models.FileDiff
 import com.zhucanle.opencodev2.ide.session.FileSnapshotStore.Companion.MAX_SNAPSHOT_BYTES
 import com.zhucanle.opencodev2.ide.util.PathUtil
+import com.zhucanle.opencodev2.ide.util.WorkspacePaths
 
 import com.intellij.history.Label
 import com.intellij.history.LocalHistory
@@ -202,6 +203,9 @@ open class SessionManager(private val project: Project) : Disposable {
         }
 
     private fun currentBasePath(): String? = activeBasePath ?: project.basePath
+
+    internal fun referencePath(file: String): String =
+        currentBasePath()?.let { WorkspacePaths(it).reference(file) } ?: PathUtil.toSystemIndependentPath(file)
 
     fun isCurrentScope(version: Int?): Boolean = version == null || version == scopeVersion.get()
 

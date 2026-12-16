@@ -10,6 +10,7 @@ import com.intellij.testFramework.LoggedErrorProcessor
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.zhucanle.opencodev2.ide.api.OpenCodeApiClient
 import com.zhucanle.opencodev2.ide.api.models.FileDiff
+import com.zhucanle.opencodev2.ide.api.models.SessionStepEndedEvent
 import com.zhucanle.opencodev2.ide.diff.DiffViewerService
 import com.zhucanle.opencodev2.ide.integration.FakeOpenCodeServer
 import com.zhucanle.opencodev2.ide.session.SessionManager
@@ -59,6 +60,23 @@ class OpenCodeConnectionRecoveryTest : BasePlatformTestCase() {
     fun testStartupReadsInfoAndOwnershipOnlyOnce() {
         service.connectToSse()
         assertEquals(listOf("info", "session"), server.requests.filterNot { it == "event" })
+    }
+
+    fun testRemoteMappingScopesRequestsAndRebasesStepFiles() {
+        val dir = Files.createTempDirectory("mapped").toFile()
+        try {
+            service.processConnectionChoice(ConnectionInfo(false, "127.0.0.1", server.activePort, "pw",
+                false, dir.path, "/srv/repo"))
+            retries.remove().run()
+            awaitConnection()
+            assertEquals(listOf("directory=/srv/repo", "directory=/srv/repo"), server.workspaceQueries.toList())
+            assertEquals(dir.path, manager.activeBasePath)
+            manager.onTurnStart("mapped")
+            service.handleEvent(SessionStepEndedEvent("mapped", files = listOf("/srv/repo/a.kt", "/srv/other/b.kt")))
+            assertEquals(setOf("a.kt"), manager.onTurnEnd("mapped")?.serverEditedFiles)
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     fun testRejectedInfoSurfacesAuthenticationFailure() {

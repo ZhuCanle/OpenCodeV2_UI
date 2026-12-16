@@ -21,6 +21,7 @@ import com.zhucanle.opencodev2.ide.util.OpenCodeServiceDiscovery
 import com.zhucanle.opencodev2.ide.util.PathUtil
 import com.zhucanle.opencodev2.ide.util.ReconnectPolicy
 import com.zhucanle.opencodev2.ide.util.ServiceEndpoint
+import com.zhucanle.opencodev2.ide.util.WorkspacePaths
 import com.zhucanle.opencodev2.ide.web.OpenCodeWebVirtualFile
 import com.zhucanle.opencodev2.ide.web.OpenCodeWebFileEditorProvider
 
@@ -132,8 +133,8 @@ class OpenCodeService internal constructor(
          *
          * `TerminalProjectOptionsProvider.getShellPath()` blocks (`runBlockingMaybeCancellable`)
          * since IntelliJ 2026.2 and throws "This method is forbidden on EDT" when called there, so
-         * the provider must never be touched on the dispatch thread (issue #3). A failed read is
-         * not fatal: `detectShell(null)` falls back to the form every shell accepts.
+         * the provider must never be touched on the dispatch thread (issue #3). Windows needs a
+         * known shell to safely quote the command.
          *
          * @param onEdt whether the caller runs on the Event Dispatch Thread
          * @param read the provider call; not invoked when [onEdt] is true
@@ -167,7 +168,7 @@ class OpenCodeService internal constructor(
     private val connections = ConnectionManager(adapters) { project.isDisposed }
     internal val connected get() = connections.connected
     @Volatile private var apiClient = initialClient
-    private var reviewEndpoint: Pair<String, Int>? = null
+    private var reviewEndpoint: Triple<String, Int, String?>? = null
     private var versionWarningShown = false
     val sessionManager: SessionManager get() = sessions ?: project.service()
     private val diffViewerService: DiffViewerService get() = viewer ?: project.service()
@@ -184,7 +185,7 @@ class OpenCodeService internal constructor(
         val context = connections.current
         val client = apiClient ?: return showConnectionDialog()
         connections.worker(context) {
-            val running = client.checkHealth(context.directory.orEmpty())
+            val running = client.checkHealth(workspace(context)?.serviceRoot.orEmpty())
             connections.ui(context) {
                 when (launchAction(
                     interactive = interactive,
@@ -237,10 +238,12 @@ class OpenCodeService internal constructor(
         }
     }
 
+    internal fun canPaste() = terminalVirtualFile != null || adapters.writer != null
+
     fun focusOrCreateTerminalAndPaste(text: String) {
         val context = connections.current
         if (text.isBlank() || !connections.valid(context)) return
-        if (terminalVirtualFile == null && adapters.writer == null) {
+        if (!canPaste()) {
             connections.ui(context) { Messages.showInfoMessage(project, "No OpenCode terminal is open.", "OpenCode") }
             return
         }
@@ -251,8 +254,11 @@ class OpenCodeService internal constructor(
     private fun schedulePaste(context: ConnectionContext, file: VirtualFile?, text: String, remaining: Int) {
         connections.worker(context, 100) {
             if (terminalVirtualFile !== file) return@worker
-            if (!writeReference(context, file, text) && remaining > 1) {
-                schedulePaste(context, file, text, remaining - 1)
+            if (!writeReference(context, file, text)) {
+                if (remaining > 1) schedulePaste(context, file, text, remaining - 1)
+                else connections.ui(context) {
+                    Messages.showInfoMessage(project, "The OpenCode terminal could not receive the reference.", "OpenCode")
+                }
             }
         }
     }
@@ -334,11 +340,13 @@ class OpenCodeService internal constructor(
                 val sessionId = event.sessionID
                 // Location-scoped as well, so it also proves ownership (e.g. after a reconnect).
                 publish { ownedSessions.add(sessionId) }
-                event.files.forEach { sessionManager.onFileEdited(sessionId, it, current) }
+                val mapping = workspace(context)?.takeIf { context.remoteRoot != null }
+                val edits = if (mapping == null) event.files else event.files.mapNotNull(mapping::serviceFile)
+                edits.forEach { sessionManager.onFileEdited(sessionId, it, current) }
                 // The step can arrive after onTurnEnd froze the snapshot. Carry its scoped file
                 // claims through the barrier before onMessageId can start the diff pipeline.
-                val files = event.files.filter { sessionManager.isOwnedChange(it) }
-                    .map { PathUtil.relativizeToProject(currentBasePath(), it) }.toSet()
+                val files = edits.filter { sessionManager.isOwnedChange(it) }
+                    .map { sessionManager.referencePath(it) }.toSet()
                 publish { turnTracker.onMessageId(sessionId, event.assistantMessageID, files) }
             }
             else -> {}
@@ -400,18 +408,21 @@ class OpenCodeService internal constructor(
         val context = connections.current
         val manager = sessionManager
         val client = apiClient ?: return manager.finishReview(snapshot)
-        val path = currentBasePath() ?: return manager.finishReview(snapshot)
+        val paths = workspace(context) ?: return manager.finishReview(snapshot)
         manager.reserveStepFiles(snapshot)
 
         connections.worker(context) submit@{
             var awaitingDisplay = false
             try {
                 if (!manager.isCurrentTurn(snapshot)) return@submit
-                val diffs = client.getSessionDiff(sessionId, path, snapshot.userMessageId)
+                val wire = client.getSessionDiff(sessionId, paths.serviceRoot, snapshot.userMessageId)
+                val diffs = if (context.remoteRoot == null) wire else wire.mapNotNull { diff ->
+                    paths.serviceFile(diff.file)?.let { diff.copy(file = it) }
+                }
                 if (!manager.isCurrentTurn(snapshot)) return@submit
                 val candidates = manager.currentCandidates(snapshot)
                 if (candidates.isEmpty()) return@submit
-                forceVfsRefresh(candidates, path)
+                forceVfsRefresh(candidates, paths.localRoot)
 
                 // Capture any late VFS events triggered by the refresh.
                 val lateVfsEvents = manager.getLiveVfsChangedFiles()
@@ -444,12 +455,13 @@ class OpenCodeService internal constructor(
             }
         }
     }
-    private fun currentBasePath() = connections.current.directory ?: project.basePath
+    private fun workspace(context: ConnectionContext) =
+        (context.directory ?: project.basePath)?.let { WorkspacePaths(it, context.remoteRoot) }
 
     internal fun connectToSse(
         context: ConnectionContext = connections.current,
         client: OpenCodeApiClient? = apiClient,
-        directory: String? = currentBasePath()
+        directory: String? = workspace(context)?.serviceRoot
     ) {
         if (client == null || directory == null) return
         connections.connect(context, client, directory, object : ConnectionManager.Events {
@@ -626,7 +638,8 @@ class OpenCodeService internal constructor(
     internal fun processConnectionChoice(choice: OpenCodeConnectDialog.ConnectionInfo) {
         if (!connections.valid(connections.current)) return
         val endpoint = if (choice.local) null else ServiceEndpoint(choice.hostname, choice.port, choice.password)
-        val context = connections.begin(choice.local, choice.useWebInterface, choice.customBasePath, endpoint)
+        val context = connections.begin(choice.local, choice.useWebInterface, choice.customBasePath, endpoint,
+            choice.remoteRoot.takeUnless { choice.local })
         releaseResources()
         if (choice.local) discover(context) else activate(context)
     }
@@ -652,25 +665,25 @@ class OpenCodeService internal constructor(
                     Messages.showErrorDialog(project, message, "OpenCode")
                     return@ui
                 }
-                val resolved = connections.begin(true, context.web, context.directory, endpoint)
+                val resolved = connections.begin(true, context.web, context.directory, endpoint, binary = binary)
                 if (recovering) releaseResources()
-                activate(resolved, binary)
+                activate(resolved)
             }
         }
     }
 
-    private fun activate(context: ConnectionContext, binary: String? = null) {
+    private fun activate(context: ConnectionContext) {
         val endpoint = context.endpoint ?: return
         val host = if (endpoint.host == "0.0.0.0") "127.0.0.1" else endpoint.host
-        val key = host to endpoint.port
+        val key = Triple(host, endpoint.port, context.remoteRoot)
         if (reviewEndpoint != null && reviewEndpoint != key) sessionManager.clear()
         reviewEndpoint = key
         sessionManager.activeBasePath = context.directory
         val client = adapters.client(endpoint.copy(host = host))
         apiClient = client
-        val directory = currentBasePath() ?: return
+        val directory = workspace(context)?.serviceRoot ?: return
         connections.worker(context) { connectToSse(context, client, directory) }
-        if (context.local || context.web) restoreUi(context, binary)
+        if (context.local || context.web) restoreUi(context, resume = context.local)
     }
 
     private fun focusTerminalUI() {
@@ -678,7 +691,7 @@ class OpenCodeService internal constructor(
         FileEditorManager.getInstance(project).openFile(file, true)
     }
 
-    private fun restoreUi(context: ConnectionContext, binary: String? = null) {
+    private fun restoreUi(context: ConnectionContext, resume: Boolean = false) {
         val endpoint = context.endpoint ?: return
         if (!context.local && !context.web) return showRemoteStatus(context)
         if (terminalVirtualFile != null || webVirtualFile != null) return focusTerminalUI()
@@ -695,14 +708,35 @@ class OpenCodeService internal constructor(
         }
         // A local TUI always attaches to the local daemon. Never substitute it for a remote server.
         if (context.local && opensTerminalTui(context.web, webVirtualFile != null)) {
-            createTerminal(context, endpoint.port, binary)
+            createTerminal(context, endpoint.port, resume)
         }
     }
 
-    private fun createTerminal(context: ConnectionContext, port: Int, command: String?) {
+    private fun createTerminal(context: ConnectionContext, port: Int, resume: Boolean) {
+        val wd = workspace(context)?.localRoot ?: return
+        connections.worker(context) {
+            val shell = readShellPathSafely(ApplicationManager.getApplication().isDispatchThread) {
+                TerminalProjectOptionsProvider.getInstance(project).shellPath
+            }
+            val line = try {
+                val family = OpenCodeCommand.detectShell(shell)
+                require(!PathUtil.isWindows() || family != OpenCodeCommand.Shell.UNKNOWN) {
+                    "Set the IDE terminal shell to CMD, PowerShell, Git Bash, Cygwin Bash or WSL."
+                }
+                val binary = requireNotNull(context.binary) { "Reconnect to discover the OpenCode CLI." }
+                OpenCodeCommand.tui(binary, resume, family, wd)
+            } catch (e: IllegalArgumentException) {
+                connections.ui(context) { Messages.showErrorDialog(project, e.message.orEmpty(), "OpenCode") }
+                return@worker
+            }
+            connections.ui(context) {
+                if (terminalVirtualFile == null) openTerminal(context, port, wd, line)
+            }
+        }
+    }
+
+    private fun openTerminal(context: ConnectionContext, port: Int, wd: String, line: String) {
         val title = "$OPEN_CODE_TAB_PREFIX($port)"
-        val wd = currentBasePath()
-        val cont = command != null
         // createLocalShellWidget() is deprecated; it only wraps createShellWidget(.., true, true) in
         // a ShellTerminalWidget cast, so call the supported API directly and convert explicitly.
         val w = ShellTerminalWidget.toShellJediTermWidgetOrThrow(
@@ -719,17 +753,9 @@ class OpenCodeService internal constructor(
                 .filterIsInstance<OpenCodeTerminalFileEditor>().firstOrNull() ?: return@ui
             if (!connections.valid(context) || terminalVirtualFile !== f) return@ui
             terminalEditor = editor
-            connections.worker(context) {
-                val binary = command ?: getOpenCodeBinary()
-                val shell = readShellPathSafely(ApplicationManager.getApplication().isDispatchThread) {
-                    TerminalProjectOptionsProvider.getInstance(project).shellPath
-                }
-                connections.ui(context) launch@{
-                    if (terminalVirtualFile !== f || !FileEditorManager.getInstance(project).isFileOpen(f)) return@launch
-                    w.executeCommand(OpenCodeCommand.tui(binary, cont, OpenCodeCommand.detectShell(shell)))
-                    runCatching { FileEditorManagerEx.getInstanceEx(project).currentWindow?.setFilePinned(f, true) }
-                }
-            }
+            if (!FileEditorManager.getInstance(project).isFileOpen(f)) return@ui
+            w.executeCommand(line)
+            runCatching { FileEditorManagerEx.getInstanceEx(project).currentWindow?.setFilePinned(f, true) }
         }
     }
 
@@ -741,8 +767,8 @@ class OpenCodeService internal constructor(
                 java.io.File(home, ".opencode/bin/opencode.exe"),
                 java.io.File("C:\\Program Files\\opencode\\opencode.exe"),
                 java.io.File("C:\\Program Files (x86)\\opencode\\opencode.exe"),
-                java.io.File(System.getenv("LOCALAPPDATA") ?: "", "opencode\\opencode.exe"),
-            )
+                System.getenv("LOCALAPPDATA")?.let { java.io.File(it, "opencode\\opencode.exe") },
+            ).filterNotNull()
         } else {
             listOf(
                 java.io.File(home, ".opencode/bin/opencode"),           // npm global install
@@ -758,13 +784,7 @@ class OpenCodeService internal constructor(
 
     /** Absolute path of the first installed CLI, or null when none of the known locations exists. */
     private fun findInstalledBinary(): String? =
-        commonInstallCandidates().firstOrNull { it.exists() && it.canExecute() }?.absolutePath
-
-    /**
-     * CLI path for the terminal command. Only checks the known install locations (no process
-     * execution), so it stays cheap and safe on the EDT; falls back to the bare name.
-     */
-    private fun getOpenCodeBinary(): String = findInstalledBinary() ?: "opencode"
+        commonInstallCandidates().firstOrNull { it.isAbsolute && it.isFile && it.canExecute() }?.absolutePath
 
     /**
      * Full CLI detection: known install locations first, then a PATH lookup.
@@ -784,23 +804,12 @@ class OpenCodeService internal constructor(
         return null
     }
 
-    /**
-     * Resolves the CLI from PATH.
-     *
-     * On Windows the result must be a file CreateProcess can start, so `where opencode` is parsed
-     * down to its first `.exe`/`.com`/`.cmd`/`.bat` match: the bare name fails because Java only
-     * appends `.exe` to it, while the first PATH match is usually the extensionless POSIX launcher
-     * shipped by npm and Scoop (issue #2). POSIX shells resolve a bare name via `execvp`, so there
-     * the name itself is a valid command.
-     */
+    /** Pin the same absolute entry point for discovery, initial launch and UI restoration. */
     private fun resolveCliFromPath(): String? {
-        if (PathUtil.isWindows()) {
-            val whereOutput = runQuietly(listOf("cmd", "/c", "where", "opencode")) ?: return null
-            return OpenCodeCliResolver.selectWindowsExecutable(whereOutput)
-        }
-        val available = runQuietly(listOf("which", "opencode")) != null ||
-            runQuietly(listOf("sh", "-lc", "command -v opencode")) != null
-        return if (available) "opencode" else null
+        if (PathUtil.isWindows()) return OpenCodeCliResolver.fromWindowsPath(System.getenv("PATH"))
+        val output = runQuietly(listOf("which", "opencode"))
+            ?: runQuietly(listOf("sh", "-lc", "command -v opencode"))
+        return output?.lineSequence()?.firstOrNull { it.startsWith('/') && java.io.File(it).canExecute() }
     }
 
     /** Runs [command] and returns its stdout, or null when it cannot be started or reports failure. */

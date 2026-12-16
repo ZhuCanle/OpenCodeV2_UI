@@ -232,8 +232,15 @@ object OpenCodeServiceDiscovery {
 
     private fun runServiceCommand(binary: String, subCommand: String, timeoutMs: Int): ProcessResult? {
         return try {
-            val cmd = GeneralCommandLine(binary, "service", subCommand)
-                .withCharset(Charset.defaultCharset())
+            val cmd = if (PathUtil.isWindows() && OpenCodeCliResolver.batch(binary)) {
+                require(binary.none { it == '"' || it.isISOControl() })
+                GeneralCommandLine(OpenCodeCliResolver.commandProcessor, "/d", "/v:off", "/c", "if", "1==1",
+                    "%OPENCODE_WRAPPER%", "service", subCommand)
+                    .withEnvironment("OPENCODE_WRAPPER", "\"${binary.replace('/', '\\')}\"")
+            } else {
+                GeneralCommandLine(binary, "service", subCommand)
+            }
+            cmd.withCharset(Charset.defaultCharset())
 
             val handler = CapturingProcessHandler(cmd)
             val output = handler.runProcess(timeoutMs)

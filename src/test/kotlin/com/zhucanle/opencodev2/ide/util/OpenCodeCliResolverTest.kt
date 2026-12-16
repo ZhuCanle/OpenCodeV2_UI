@@ -5,6 +5,22 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class OpenCodeCliResolverTest {
+    @Test
+    fun searchesUnicodePathWithoutDecodingConsoleOutput() {
+        val root = java.nio.file.Files.createTempDirectory("中文 A&B \$Team").toFile()
+        try {
+            java.io.File(root, "opencode").createNewFile()
+            val wrapper = java.io.File(root, "opencode.cmd").apply { createNewFile() }
+            assertEquals(wrapper.path, OpenCodeCliResolver.fromWindowsPath("relative;\"${root.path}\""))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+    @Test
+    fun acceptsQuotedUnicodeWrapperButNotRelativeMatches() {
+        assertEquals("D:/中文 A&B/npm/opencode.cmd",
+            OpenCodeCliResolver.selectWindowsExecutable("opencode.exe\n\"D:/中文 A&B/npm/opencode.cmd\""))
+    }
 
     @Test
     fun skipsTheExtensionlessPosixShimAndTakesTheCmdWrapper() {

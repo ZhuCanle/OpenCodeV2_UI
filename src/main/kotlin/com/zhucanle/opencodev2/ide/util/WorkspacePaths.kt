@@ -1,0 +1,69 @@
+package com.zhucanle.opencodev2.ide.util
+
+/** The host owns files, the shell owns cd, and the service owns HTTP and SSE paths. */
+internal class WorkspacePaths(local: String, remote: String? = null) {
+    val localRoot = PathUtil.toSystemIndependentPath(local)
+    val serviceRoot = PathUtil.toOpenCodeServerPath(remote ?: local)
+
+    fun terminalRoot(shell: OpenCodeCommand.Shell): String {
+        require(!localRoot.startsWith("//") || shell == OpenCodeCommand.Shell.POWERSHELL) {
+            "This terminal cannot use a UNC working directory. Map a drive or connect to a remote server."
+        }
+        return if (shell == OpenCodeCommand.Shell.WSL) wslPath(localRoot) else localRoot
+    }
+
+    fun reference(file: String): String = PathUtil.relativizeToProject(localRoot, file)
+
+    /** Only translate absolute service paths under the configured root. Never rebase an escape. */
+    fun serviceFile(file: String): String? {
+        val path = PathUtil.toOpenCodeServerPath(file)
+        val relative = when {
+            path.startsWith('/') || drive.containsMatchIn(path) -> descendant(serviceRoot, path) ?: return null
+            else -> path
+        }
+        return relative.takeUnless { it.split('/').any { part -> part == ".." || part.isEmpty() } ||
+            drivePrefix.containsMatchIn(it) }
+    }
+
+    fun localLink(file: String): String? {
+        val path = PathUtil.toSystemIndependentPath(file)
+        if (drive.containsMatchIn(localRoot)) {
+            val drivePath = wslPath(localRoot).removePrefix("/mnt")
+            val suffix = listOf("/mnt", "/cygdrive", "").firstNotNullOfOrNull { descendant(it + drivePath, path) }
+            if (suffix != null && ".." !in suffix.split('/')) return "${localRoot.trimEnd('/')}/$suffix"
+        }
+        return PathUtil.resolveLiteralPath(localRoot, path)
+    }
+
+    companion object {
+        private val drivePrefix = Regex("^[A-Za-z]:")
+        private val drive = Regex("^[A-Za-z]:/")
+        private fun windows(path: String) = drive.containsMatchIn(path) || path.startsWith("//")
+
+        fun absolute(path: String): Boolean {
+            val value = PathUtil.toOpenCodeServerPath(path)
+            return (value.startsWith('/') || drive.containsMatchIn(value)) &&
+                value.split('/').none { it == ".." || it == "." } &&
+                (!value.startsWith("//") || Regex("^//[^/]+/[^/]+").containsMatchIn(value))
+        }
+
+        fun wslPath(path: String): String {
+            require(drive.containsMatchIn(path)) {
+                "WSL requires a Windows drive path. Install the Windows CLI and use a drive mounted under /mnt."
+            }
+            return "/mnt/${path.first().lowercaseChar()}${path.drop(2)}"
+        }
+
+        private fun descendant(root: String, path: String): String? {
+            val prefix = "${root.trimEnd('/')}/"
+            return path.takeIf { it.startsWith(prefix, ignoreCase = windows(root)) }?.drop(prefix.length)
+        }
+
+        fun sameServiceDirectory(a: String, b: String, local: Boolean = false): Boolean {
+            if (local) return PathUtil.sameDirectory(a, b)
+            val left = PathUtil.toOpenCodeServerPath(a).trimEnd('/')
+            val right = PathUtil.toOpenCodeServerPath(b).trimEnd('/')
+            return left.equals(right, ignoreCase = windows(PathUtil.toOpenCodeServerPath(b)))
+        }
+    }
+}

@@ -2,7 +2,7 @@ package com.zhucanle.opencodev2.ide.api
 
 import com.zhucanle.opencodev2.ide.api.models.OpenCodeEvent
 import com.zhucanle.opencodev2.ide.api.models.OpenCodeEventDeserializer
-import com.zhucanle.opencodev2.ide.util.PathUtil
+import com.zhucanle.opencodev2.ide.util.WorkspacePaths
 import com.zhucanle.opencodev2.ide.util.ServerAuth
 import com.google.gson.GsonBuilder
 import com.google.gson.JsonElement
@@ -32,7 +32,8 @@ class SseEventListener(
     private val onDisconnected: () -> Unit = {},
     private val username: String? = null,
     private val password: String? = null,
-    transport: Call.Factory? = null
+    transport: Call.Factory? = null,
+    private val local: Boolean = false
 ) {
     private val logger = Logger.getInstance(SseEventListener::class.java)
 
@@ -88,7 +89,7 @@ class SseEventListener(
             isScopedTo(parseFrame(payload), directory)
 
         /** [isScopedTo] for an already parsed frame. */
-        internal fun isScopedTo(frame: JsonElement?, directory: String): Boolean {
+        internal fun isScopedTo(frame: JsonElement?, directory: String, local: Boolean = false): Boolean {
             val locationDirectory = try {
                 if (frame == null || !frame.isJsonObject) return true
                 val location = frame.asJsonObject.get("location")
@@ -99,7 +100,7 @@ class SseEventListener(
             } catch (_: Exception) {
                 return true
             } ?: return true
-            return PathUtil.sameDirectory(locationDirectory, directory)
+            return WorkspacePaths.sameServiceDirectory(locationDirectory, directory, local)
         }
     }
 
@@ -184,7 +185,7 @@ class SseEventListener(
         try {
             // Parse once: the scope check and the decoder used to parse the same frame separately.
             val frame = parseFrame(json)
-            if (!isScopedTo(frame, projectPath)) {
+            if (!isScopedTo(frame, projectPath, local)) {
                 logger.debug("[SSE] Ignoring event from another directory")
                 return
             }

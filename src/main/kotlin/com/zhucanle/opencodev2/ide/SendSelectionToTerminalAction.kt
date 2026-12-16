@@ -7,7 +7,6 @@ import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.components.service
-import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 
 /**
@@ -16,8 +15,7 @@ import com.intellij.openapi.vfs.VirtualFile
  * - Editor selection: @path#Lstart-end (NO content, just the reference)
  * - Project View selection: @path for each file/directory
  *
- * If the OpenCode terminal is not open yet, the plugin will create/focus it
- * and then paste the reference (Claude-style UX).
+ * Requires an active terminal; a web tab cannot receive TTY input.
  */
 class SendSelectionToTerminalAction : AnAction() {
 
@@ -36,7 +34,7 @@ class SendSelectionToTerminalAction : AnAction() {
 
         if (editor != null) {
             val file = e.getData(CommonDataKeys.VIRTUAL_FILE)
-            val relativePath = file?.let { getRelativePath(project, it) }
+            val relativePath = file?.let { openCodeService.sessionManager.referencePath(it.path) }
 
             if (relativePath != null) {
                 val referencePath = formatPathReference(relativePath)
@@ -45,7 +43,7 @@ class SendSelectionToTerminalAction : AnAction() {
                     val selectionModel = editor.selectionModel
                     val document = editor.document
                     val startLine = document.getLineNumber(selectionModel.selectionStart) + 1
-                    val endLine = document.getLineNumber(selectionModel.selectionEnd) + 1
+                    val endLine = document.getLineNumber(selectionModel.selectionEnd - 1) + 1
 
                     textToSend.append("@$referencePath#L$startLine-$endLine")
                 } else {
@@ -58,7 +56,7 @@ class SendSelectionToTerminalAction : AnAction() {
             val focusedFile = e.getData(CommonDataKeys.VIRTUAL_FILE)
             val normalizedSelection = normalizeProjectSelection(virtualFiles, focusedFile)
             for (file in normalizedSelection) {
-                val relativePath = getRelativePath(project, file)
+                val relativePath = openCodeService.sessionManager.referencePath(file.path)
                 val referencePath = formatPathReference(relativePath)
                 textToSend.append("@$referencePath ")
             }
@@ -83,16 +81,15 @@ class SendSelectionToTerminalAction : AnAction() {
         val hasEditorContext = editor != null && e.getData(CommonDataKeys.VIRTUAL_FILE) != null
         val hasFileSelection = virtualFiles != null && virtualFiles.isNotEmpty()
 
-        // Always available even if terminal isn't created yet
         e.presentation.isEnabledAndVisible = hasEditorContext || hasFileSelection
-    }
-
-    private fun getRelativePath(project: Project, file: VirtualFile): String {
-        return PathUtil.relativizeToProject(project, file.path)
+        if (!project.service<OpenCodeService>().canPaste()) {
+            e.presentation.isEnabled = false
+            e.presentation.description = "Open an OpenCode terminal to send references."
+        }
     }
 
     private fun formatPathReference(path: String): String {
-        return if (path.contains(" ")) {
+        return if (path.any { it.isWhitespace() || it == '#' }) {
             "\"$path\""
         } else {
             path

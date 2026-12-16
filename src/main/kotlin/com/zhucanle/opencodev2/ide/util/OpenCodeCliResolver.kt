@@ -11,8 +11,10 @@ package com.zhucanle.opencodev2.ide.util
  * those in `where` order (which follows PATH order) and drops everything else.
  */
 object OpenCodeCliResolver {
+    internal val commandProcessor: String
+        get() = "${System.getenv("SystemRoot") ?: "C:\\Windows"}\\System32\\cmd.exe"
 
-    /** Extensions Windows can start directly; other PATHEXT entries are scripts Java cannot run. */
+    /** Native executables and wrappers supported through the Windows command processor. */
     private val RUNNABLE_EXTENSIONS = listOf(".exe", ".com", ".cmd", ".bat")
 
     /**
@@ -21,6 +23,15 @@ object OpenCodeCliResolver {
      */
     fun selectWindowsExecutable(whereOutput: String): String? =
         whereOutput.lineSequence()
-            .map { it.trim() }
-            .firstOrNull { path -> path.isNotEmpty() && RUNNABLE_EXTENSIONS.any { path.endsWith(it, ignoreCase = true) } }
+            .map { it.trim().removeSurrounding("\"") }
+            .firstOrNull { path -> WorkspacePaths.absolute(path) && RUNNABLE_EXTENSIONS.any { path.endsWith(it, true) } }
+
+    internal fun batch(path: String) = path.endsWith(".cmd", true) || path.endsWith(".bat", true)
+
+    /** Avoid decoding where.exe output using the wrong Windows code page. */
+    internal fun fromWindowsPath(path: String?): String? = path.orEmpty().splitToSequence(';')
+        .map { java.io.File(it.trim().removeSurrounding("\"")) }
+        .filter { it.isAbsolute }
+        .flatMap { dir -> RUNNABLE_EXTENSIONS.map { java.io.File(dir, "opencode$it") } }
+        .firstOrNull { it.isFile }?.absolutePath
 }

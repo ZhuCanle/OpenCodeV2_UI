@@ -38,9 +38,12 @@ internal class ConnectionManager(
     fun valid(context: ConnectionContext) = !disposed && current === context && !expired()
 
     @Synchronized
-    fun begin(local: Boolean, web: Boolean, directory: String?, endpoint: ServiceEndpoint? = null): ConnectionContext {
+    fun begin(
+        local: Boolean, web: Boolean, directory: String?, endpoint: ServiceEndpoint? = null,
+        remoteRoot: String? = null, binary: String? = null
+    ): ConnectionContext {
         if (disposed) return current
-        current = ConnectionContext(current.generation + 1, local, web, directory, endpoint)
+        current = ConnectionContext(current.generation + 1, local, web, directory, endpoint, remoteRoot, binary)
         synchronized(jobs) { jobs.toList() }.forEach { it.cancel(true) }
         listener?.disconnect()
         listener = null
@@ -55,7 +58,8 @@ internal class ConnectionManager(
     @Synchronized
     fun restart(context: ConnectionContext): ConnectionContext {
         if (!valid(context)) return current
-        return begin(context.local, context.web, context.directory, context.endpoint.takeUnless { context.local })
+        return begin(context.local, context.web, context.directory, context.endpoint.takeUnless { context.local },
+            context.remoteRoot)
     }
 
     @Synchronized
@@ -159,7 +163,8 @@ internal class ConnectionManager(
                             everConnected = true
                         }
                     },
-                    onDisconnected = { publish { failed() } }
+                    onDisconnected = { publish { failed() } },
+                    local = context.local
                 )
                 listener = stream
                 stream.connect()

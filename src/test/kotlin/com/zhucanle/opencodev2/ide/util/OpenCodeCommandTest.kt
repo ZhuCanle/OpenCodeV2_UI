@@ -8,6 +8,44 @@ import org.junit.Test
  * The opencode CLI (v2) launches the TUI and takes no top-level `--hostname`/`--port` flags.
  */
 class OpenCodeCommandTest {
+    @Test
+    fun onlyExecutableDeterminesShell() {
+        assertEquals(OpenCodeCommand.Shell.POSIX,
+            OpenCodeCommand.detectShell("\"C:/Users/wsluser/Git Bash/bin/bash.exe\" --login -i"))
+        assertEquals(OpenCodeCommand.Shell.CMD, OpenCodeCommand.detectShell("cmd /k echo wsl.exe"))
+        assertEquals(OpenCodeCommand.Shell.UNKNOWN, OpenCodeCommand.detectShell("git-helper.exe --pwsh"))
+    }
+
+    @Test
+    fun literalPathsAndInterop() {
+        val binary = "D:/中文 A&B/\$Team/opencode.exe"
+        assertEquals("& 'D:/中文 A&B/\$Team/opencode.exe'",
+            OpenCodeCommand.tui(binary, false, OpenCodeCommand.Shell.POWERSHELL))
+        assertEquals("'/mnt/d/中文 A&B/\$Team/opencode.exe'",
+            OpenCodeCommand.tui(binary, false, OpenCodeCommand.Shell.WSL))
+        for (shell in listOf(OpenCodeCommand.Shell.POSIX, OpenCodeCommand.Shell.WSL,
+            OpenCodeCommand.Shell.CMD, OpenCodeCommand.Shell.POWERSHELL)) {
+            val command = OpenCodeCommand.tui("C:/A&B/npm/opencode.cmd", true, shell)
+            org.junit.Assert.assertTrue(command, command.contains("cmd.exe") && command.endsWith("--continue"))
+        }
+    }
+
+    @Test
+    fun unsupportedWslPathsNeverFallBackToLinuxCli() {
+        for (path in listOf("opencode", "//server/share/opencode.exe", "\\\\wsl$\\Ubuntu\\opencode.exe")) {
+            org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+                OpenCodeCommand.tui(path, false, OpenCodeCommand.Shell.WSL)
+            }
+        }
+    }
+
+    @Test
+    fun interopUsesSystemCmdAndReportsUnavailableMounts() {
+        val command = OpenCodeCommand.tui("D:/tools/cli.cmd", true, OpenCodeCommand.Shell.WSL, "D:/A&B")
+        org.junit.Assert.assertTrue(command, command.contains("/System32/cmd.exe"))
+        org.junit.Assert.assertTrue(command, command.contains("WSL interop"))
+        org.junit.Assert.assertTrue(command, command.contains("cd -- '/mnt/d/A&B'"))
+    }
 
     @Test
     fun plainTuiCommandHasNoHostOrPortFlags() {

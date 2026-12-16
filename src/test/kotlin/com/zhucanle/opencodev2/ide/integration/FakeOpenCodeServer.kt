@@ -36,6 +36,7 @@ class FakeOpenCodeServer(val port: Int) {
     @Volatile private var sessionsResponse = """{"data":[]}"""
     @Volatile private var sessionsStatus = 200
     val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+    val workspaceQueries = java.util.concurrent.CopyOnWriteArrayList<String>()
     @Volatile var handshakeStatus = 200
     private var activeSessionResponse = """{"data":{}}"""
 
@@ -65,6 +66,7 @@ class FakeOpenCodeServer(val port: Int) {
         }
 
         server.createContext("/api/session") { ex ->
+            workspaceQueries.add(ex.requestURI.query.orEmpty())
             requests.add("session")
             withAuth(ex) {
                 val path = ex.requestURI.path
@@ -77,6 +79,7 @@ class FakeOpenCodeServer(val port: Int) {
         }
 
         server.createContext("/api/event") { ex ->
+            workspaceQueries.add(ex.requestURI.query.orEmpty())
             requests.add("event")
             withAuth(ex) {
                 if (handshakeStatus == 200) streamEvents(ex)
