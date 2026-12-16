@@ -33,8 +33,12 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.PosixFileAttributeView
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -1153,7 +1157,8 @@ open class SessionManager(private val project: Project) : Disposable {
                 (pending == null || pending == entry)
         }
 
-        fun finish() {
+        fun finish() = synchronized(scopeLock) {
+            if (!stillCurrent()) return@synchronized
             pendingDiffs.remove(path, entry)
             if (entry.isNewFile) lastKnownFileStates.remove(path) else lastKnownFileStates[path] = entry.beforeContent
         }
@@ -1161,48 +1166,103 @@ open class SessionManager(private val project: Project) : Disposable {
         if (entry.diff.deleted) {
             if (vf != null || entry.isNewFile || entry.resolvedBefore == null) return false
             val bytes = entry.beforeContent.toByteArray()
-            val roots = workspaceRoots()
-            synchronized(scopeLock) {
-                if (!stillCurrent() || PathUtil.checkedPath(roots, absolute) != target) return false
-                Files.write(target, bytes, CREATE_NEW)
-                finish()
-            }
+            if (PathUtil.checkedPath(workspaceRoots(), absolute) != target || !stillCurrent()) return false
+            Files.write(target, bytes, CREATE_NEW)
+            finish()
             fs.refreshAndFindFileByPath(absolute)
             return true
         }
 
         if (vf == null || (!entry.isNewFile && entry.resolvedBefore == null)) return false
         val stamp = runReadAction { vf.modificationStamp }
-        val before = Files.readAttributes(target, BasicFileAttributes::class.java)
+        val before = Files.readAttributes(target, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
         if (before.size() > MAX_SNAPSHOT_BYTES || entry.resolvedAfter.length > MAX_SNAPSHOT_BYTES) return false
         val expectedBytes = entry.resolvedAfter.toByteArray()
         if (before.size() != expectedBytes.size.toLong() || !matchesDiskBytes(target, expectedBytes)) return false
         val expectedDocument = StringUtil.convertLineSeparators(entry.resolvedAfter)
-        var success = false
-        ApplicationManager.getApplication().invokeAndWait {
-            runWriteAction {
-                synchronized(scopeLock) {
-                    if (!stillCurrent() || !vf.isValid || vf.path != absolute || vf.modificationStamp != stamp) {
-                        return@runWriteAction
+        val documents = FileDocumentManager.getInstance()
+        // Pin even an unopened document so opening an editor during the disk operation uses the same guard.
+        val document = runReadAction {
+            vf.computeWithPreloadedContentHint(expectedBytes) { documents.getDocument(vf) }
+        } ?: return false
+        val app = ApplicationManager.getApplication()
+        val documentStamp = document.modificationStamp
+        fun unchanged() = stillCurrent() && vf.isValid && vf.path == absolute && vf.modificationStamp == stamp &&
+            documents.getCachedDocument(vf) === document && document.modificationStamp == documentStamp &&
+            !documents.isDocumentUnsaved(document)
+
+        var guarded = false
+        try {
+            app.invokeAndWait {
+                runWriteAction {
+                    if (unchanged() && document.isWritable && document.text == expectedDocument) {
+                        guarded = true
+                        document.setReadOnly(true)
                     }
-                    val document = FileDocumentManager.getInstance().getCachedDocument(vf)
-                    if (document != null && document.text != expectedDocument) return@runWriteAction
-                    if (PathUtil.checkedPath(workspaceRoots(), absolute) != target) return@runWriteAction
-                    val now = Files.readAttributes(target, BasicFileAttributes::class.java)
-                    if (before.fileKey() != now.fileKey() || before.size() != now.size() ||
-                        before.lastModifiedTime() != now.lastModifiedTime()) return@runWriteAction
-                    // A same-size external edit can preserve timestamps and bypass VFS notifications.
-                    if (!matchesDiskBytes(target, expectedBytes)) return@runWriteAction
-                    if (entry.isNewFile) vf.delete(this@SessionManager) else VfsUtil.saveText(vf, entry.beforeContent)
-                    finish()
-                    success = true
+                }
+            }
+            if (!guarded) return false
+
+            fun sameTarget(): Boolean {
+                if (PathUtil.checkedPath(workspaceRoots(), absolute) != target) return false
+                val now = Files.readAttributes(target, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+                return now.isRegularFile && before.fileKey() == now.fileKey() && before.size() == now.size() &&
+                    before.lastModifiedTime() == now.lastModifiedTime()
+            }
+
+            fun canMutate(): Boolean {
+                // Neither a read action nor scopeLock may span the potentially slow disk comparison.
+                if (!sameTarget() || !matchesDiskBytes(target, expectedBytes) || !sameTarget()) return false
+                return runReadAction { unchanged() && !document.isWritable }
+            }
+
+            if (entry.isNewFile) {
+                if (!canMutate()) return false
+                Files.delete(target)
+            } else {
+                if (!sameTarget()) return false
+                if (!restoreFile(target, entry.beforeContent.toByteArray(), ::canMutate)) return false
+            }
+            finish()
+            // Only the worker waits for refresh. Keep the document protected until VFS has applied the change.
+            vf.refresh(false, false)
+            return true
+        } finally {
+            if (guarded) app.invokeAndWait {
+                runWriteAction {
+                    if (!document.isWritable && (!vf.isValid || vf.isWritable)) document.setReadOnly(false)
                 }
             }
         }
-        return success
     }
 
-    private fun matchesDiskBytes(target: Path, expected: ByteArray): Boolean {
+    private fun restoreFile(target: Path, bytes: ByteArray, canMutate: () -> Boolean): Boolean {
+        val temporary = Files.createTempFile(target.parent, ".opencode-", ".tmp")
+        val key = Files.readAttributes(temporary, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
+        fun ownsTemporary(): Boolean {
+            if (PathUtil.checkedPath(listOf(target.parent.toString()), temporary.toString()) != temporary) return false
+            val attributes = Files.readAttributes(temporary, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+            return attributes.isRegularFile && attributes.fileKey() == key
+        }
+        var moved = false
+        try {
+            if (!ownsTemporary()) return false
+            Files.write(temporary, bytes, WRITE, NOFOLLOW_LINKS)
+            Files.getFileAttributeView(target, PosixFileAttributeView::class.java, NOFOLLOW_LINKS)?.let {
+                val permissions = it.readAttributes().permissions()
+                Files.getFileAttributeView(temporary, PosixFileAttributeView::class.java, NOFOLLOW_LINKS)
+                    .setPermissions(permissions)
+            }
+            if (!canMutate() || !ownsTemporary()) return false
+            Files.move(temporary, target, ATOMIC_MOVE, REPLACE_EXISTING)
+            moved = true
+            return true
+        } finally {
+            if (!moved && ownsTemporary()) Files.deleteIfExists(temporary)
+        }
+    }
+
+    internal open fun matchesDiskBytes(target: Path, expected: ByteArray): Boolean {
         if (expected.size > MAX_SNAPSHOT_BYTES) return false
         Files.newInputStream(target, NOFOLLOW_LINKS).use { input ->
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)

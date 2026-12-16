@@ -14,6 +14,8 @@ import com.zhucanle.opencodev2.ide.api.models.DiffEntry
 import com.zhucanle.opencodev2.ide.api.models.FileDiff
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class RejectDiffSafetyTest : BasePlatformTestCase() {
@@ -61,9 +63,92 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
 
     fun testRejectPreservesSameSizeRewriteBeforeDelete() = checkLateRewrite(created = true)
 
+    fun testFinalComparisonAllowsEdtProgressAndProtectsDocument() = checkSlowComparison(switchScope = false)
+
+    fun testScopeSwitchDuringFinalComparisonCancelsRejectAndReleasesDocument() =
+        checkSlowComparison(switchScope = true)
+
+    private fun checkSlowComparison(switchScope: Boolean) {
+        val vf = createFile("slow.txt", "AI edit")
+        val document = checkNotNull(FileDocumentManager.getInstance().getDocument(vf))
+        val app = ApplicationManager.getApplication()
+        val eventProcessed = CountDownLatch(1)
+        var protectedOnEdt = false
+        var comparisons = 0
+        Disposer.dispose(manager)
+        manager = object : SessionManager(project) {
+            override fun matchesDiskBytes(target: Path, expected: ByteArray): Boolean {
+                comparisons++
+                if (app.isDispatchThread || app.isReadAccessAllowed) return false
+                if (comparisons == 2) {
+                    app.invokeLater {
+                        // Acquiring the session lock must also be possible while the worker is stalled.
+                        activeBasePath = if (switchScope) File(directory, "other").path else directory.path
+                        protectedOnEdt = !document.isWritable
+                        eventProcessed.countDown()
+                    }
+                    if (!eventProcessed.await(3, TimeUnit.SECONDS)) return false
+                }
+                return super.matchesDiskBytes(target, expected)
+            }
+        }.apply { activeBasePath = directory.path }
+        val entry = DiffEntry(vf.path, FileDiff(vf.path, "", 1, 1, "modified"),
+            resolvedBefore = "original", resolvedAfter = "AI edit")
+        assertEquals(!switchScope, reject(entry))
+        assertTrue(protectedOnEdt)
+        assertTrue(document.isWritable)
+        val expected = if (switchScope) "AI edit" else "original"
+        assertEquals(expected, document.text)
+        assertEquals(expected, File(vf.path).readText())
+        assertFalse(directory.listFiles().orEmpty().any { it.name.startsWith(".opencode-") })
+    }
+
+    fun testRejectDeletesUnchangedNewFileAndRefreshesVfs() {
+        val vf = createFile("created.txt", "AI edit")
+        val disk = File(vf.path)
+        val entry = DiffEntry(vf.path, FileDiff(vf.path, "", 1, 0, "added"),
+            resolvedBefore = "", resolvedAfter = "AI edit", isCreatedExplicitly = true)
+        assertTrue(reject(entry))
+        assertFalse(disk.exists())
+        assertFalse(vf.isValid)
+    }
+
+    fun testRedirectDuringFinalComparisonCannotDeleteExternalFile() {
+        if (File.separatorChar == '\\') return
+        val vf = createFile("workspace/sub/new.txt", "AI edit")
+        val parent = File(vf.path).parentFile.toPath()
+        val moved = parent.resolveSibling("moved")
+        val outside = File(directory, "outside").apply { mkdir() }
+        val external = File(outside, "new.txt").apply { writeText("AI edit") }
+        var comparisons = 0
+        Disposer.dispose(manager)
+        manager = object : SessionManager(project) {
+            override fun matchesDiskBytes(target: Path, expected: ByteArray): Boolean {
+                val matches = super.matchesDiskBytes(target, expected)
+                if (++comparisons == 2) {
+                    Files.move(parent, moved)
+                    Files.createSymbolicLink(parent, outside.toPath())
+                }
+                return matches
+            }
+        }.apply { activeBasePath = File(directory, "workspace").path }
+        val entry = DiffEntry(vf.path, FileDiff(vf.path, "", 1, 0, "added"),
+            resolvedBefore = "", resolvedAfter = "AI edit", isCreatedExplicitly = true)
+        try {
+            val result = reject(entry)
+            assertEquals(2, comparisons)
+            assertTrue(external.isFile)
+            assertEquals("AI edit", external.readText())
+            assertFalse(result)
+        } finally {
+            if (Files.isSymbolicLink(parent)) Files.delete(parent)
+        }
+    }
+
     private fun checkLateRewrite(created: Boolean) {
         val prefix = "x".repeat(16 * 1024)
         val vf = createFile("late.txt", prefix + "AI edit")
+        val document = checkNotNull(FileDocumentManager.getInstance().getDocument(vf))
         val path = File(vf.path).toPath()
         val time = Files.getLastModifiedTime(path)
         val stamp = vf.modificationStamp
@@ -85,6 +170,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         val result = reject(entry)
         assertTrue("Expected a write action after background preparation", rewritten)
         assertFalse(result)
+        assertTrue(document.isWritable)
         assertEquals(prefix + "my edit", Files.readString(path))
     }
 
