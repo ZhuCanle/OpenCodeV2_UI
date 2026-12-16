@@ -8,6 +8,7 @@ import com.intellij.history.Label
 import com.intellij.history.LocalHistory
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.runReadAction
 import com.intellij.openapi.application.runWriteAction
 import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.diagnostic.Logger
@@ -30,7 +31,9 @@ import org.jetbrains.annotations.VisibleForTesting
 
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -153,9 +156,11 @@ open class SessionManager(private val project: Project) : Disposable {
         project.basePath?.let { roots.add(it) }
         activeBasePath?.let { roots.add(it) }
         if (ApplicationManager.getApplication() != null) {
-            runCatching { ProjectRootManager.getInstance(project).contentRoots }
-                .getOrNull()
-                ?.forEach { roots.add(it.path) }
+            runReadAction {
+                if (!project.isDisposed) {
+                    project.getService(ProjectRootManager::class.java)?.contentRoots?.forEach { roots.add(it.path) }
+                }
+            }
         }
         return roots
     }
@@ -1088,20 +1093,15 @@ open class SessionManager(private val project: Project) : Disposable {
                 val absolutePath = PathUtil.resolveLiteralPath(basePath, path)
                 val target = absolutePath?.let { PathUtil.checkedPath(workspaceRoots(), it) }
                 val file = target?.toFile()
-                val matchesSnapshot = file != null && if (entry.diff.deleted) {
-                    !file.exists()
-                } else {
-                    file.isFile && file.readText() == entry.resolvedAfter
-                }
-                if (!matchesSnapshot) {
-                    logger.warn("[SessionManager] Accept refused: $path changed since this diff was captured")
-                    onComplete?.let { cb -> ApplicationManager.getApplication().invokeLater { cb(false) } }
-                    return@submit
-                }
-                val root = generateSequence(file.parentFile) { it.parentFile }.firstOrNull { File(it, ".git").exists() }
-                if (root != null && isCurrentScope(version) && pendingDiffs[path] === entry &&
-                    PathUtil.checkedPath(workspaceRoots(), absolutePath) == target) {
-                    success = GitStageService().stage(root, file.relativeTo(root).invariantSeparatorsPath)
+                val root = generateSequence(file?.parentFile) { it.parentFile }.firstOrNull { File(it, ".git").exists() }
+                if (file != null && root != null) {
+                    // Check the snapshot after the potentially slow index scan, immediately before add.
+                    val staging = GitStageService {
+                        val matches = if (entry.diff.deleted) !file.exists() else file.readText() == entry.resolvedAfter
+                        matches && !project.isDisposed && isCurrentScope(version) && pendingDiffs[path] === entry &&
+                            PathUtil.checkedPath(workspaceRoots(), absolutePath) == target
+                    }
+                    success = staging.stage(root, file.relativeTo(root).invariantSeparatorsPath)
                 }
                 if (!success) logger.warn("[SessionManager] Could not stage: $path")
             } catch (e: Exception) {
@@ -1123,87 +1123,78 @@ open class SessionManager(private val project: Project) : Disposable {
      * Reject a diff: restore file to its original state.
      */
     fun rejectDiff(entry: DiffEntry, onComplete: ((Boolean) -> Unit)? = null) {
+        val app = ApplicationManager.getApplication()
+        val (base, version) = synchronized(scopeLock) { currentBasePath() to scopeVersion.get() }
+        AppExecutorUtil.getAppExecutorService().submit {
+            val success = try {
+                val absolute = PathUtil.resolveLiteralPath(base, entry.file)
+                val target = absolute?.let { PathUtil.checkedPath(workspaceRoots(), it) }
+                target != null && rejectChecked(entry, version, absolute, target)
+            } catch (e: Exception) {
+                logger.warn("[SessionManager] Reject failed: ${entry.file}", e)
+                false
+            }
+            app.invokeLater {
+                val current = success && isCurrentScope(version) && !project.isDisposed
+                if (current) createSystemLabel("OpenCode Rejected: ${entry.file}")
+                onComplete?.invoke(current)
+            }
+        }
+    }
+
+    private fun rejectChecked(entry: DiffEntry, version: Int, absolute: String, target: Path): Boolean {
         val path = entry.file
-        val absPath = PathUtil.resolveLiteralPath(currentBasePath(), path)
-        
-        val target = absPath?.let { PathUtil.checkedPath(workspaceRoots(), it) }
-        if (target == null) {
-            logger.warn("[SessionManager] Reject: cannot resolve path: $path")
-            onComplete?.let { ApplicationManager.getApplication().invokeLater { it(false) } }
-            return
+        val fs = LocalFileSystem.getInstance()
+        val vf = fs.refreshAndFindFileByPath(absolute)
+        fun stillCurrent(): Boolean {
+            val pending = pendingDiffs[path]
+            return !project.isDisposed && isCurrentScope(version) && isCurrentScope(entry.scopeVersion) &&
+                (pending == null || pending == entry)
         }
 
-        // Use the entry's resolved before content
-        val beforeContent = entry.beforeContent
-        logger.info("[SessionManager] Reject: $path (restore ${beforeContent.length} chars)")
+        fun finish() {
+            pendingDiffs.remove(path, entry)
+            if (entry.isNewFile) lastKnownFileStates.remove(path) else lastKnownFileStates[path] = entry.beforeContent
+        }
 
-        ApplicationManager.getApplication().invokeLater {
-            var success = false
+        if (entry.diff.deleted) {
+            if (vf != null || entry.isNewFile || entry.resolvedBefore == null) return false
+            val bytes = entry.beforeContent.toByteArray()
+            val roots = workspaceRoots()
+            synchronized(scopeLock) {
+                if (!stillCurrent() || PathUtil.checkedPath(roots, absolute) != target) return false
+                Files.write(target, bytes, CREATE_NEW)
+                finish()
+            }
+            fs.refreshAndFindFileByPath(absolute)
+            return true
+        }
+
+        if (vf == null || (!entry.isNewFile && entry.resolvedBefore == null)) return false
+        val stamp = runReadAction { vf.modificationStamp }
+        val before = Files.readAttributes(target, BasicFileAttributes::class.java)
+        if (Files.readString(target) != entry.resolvedAfter) return false
+        val expectedDocument = StringUtil.convertLineSeparators(entry.resolvedAfter)
+        var success = false
+        ApplicationManager.getApplication().invokeAndWait {
             runWriteAction {
                 synchronized(scopeLock) {
-                    try {
-                        if (PathUtil.checkedPath(workspaceRoots(), absPath) != target) return@runWriteAction
-                        val vf = LocalFileSystem.getInstance().refreshAndFindFileByPath(absPath)
-
-                        // Compare both disk and unsaved editor state inside the write action.
-                        val pending = pendingDiffs[path]
-                        val onDisk = vf?.let { String(it.contentsToByteArray(), Charsets.UTF_8) }
-                        val document = vf?.let { FileDocumentManager.getInstance().getCachedDocument(it) }
-                        val expectedDocument = StringUtil.convertLineSeparators(entry.resolvedAfter)
-                        val expectedExists = !entry.diff.deleted
-                        if (!isCurrentScope(entry.scopeVersion) ||
-                            (pending != null && pending != entry) ||
-                            (vf != null) != expectedExists ||
-                            (onDisk != null && onDisk != entry.resolvedAfter) ||
-                            (document != null && document.text != expectedDocument)) {
-                            logger.warn("[SessionManager] Reject refused: $path changed since this diff was captured")
-                            return@runWriteAction
-                        }
-
-                        if (PathUtil.checkedPath(workspaceRoots(), absPath) != target) return@runWriteAction
-                        when {
-                            vf != null && entry.isNewFile -> {
-                                vf.delete(this@SessionManager)
-                                success = true
-                                logger.info("[SessionManager] Rejected (deleted new file): $path")
-                            }
-                            vf != null -> {
-                                if (entry.resolvedBefore == null && onDisk?.isNotEmpty() == true) {
-                                    logger.warn("[SessionManager] Reject refused: original content is unknown for $path")
-                                } else {
-                                    VfsUtil.saveText(vf, beforeContent)
-                                    success = true
-                                    logger.info("[SessionManager] Rejected (restored): $path")
-                                }
-                            }
-                            entry.resolvedBefore != null && !entry.isNewFile -> {
-                                Files.writeString(target, beforeContent, CREATE_NEW)
-                                LocalFileSystem.getInstance().refreshAndFindFileByIoFile(target.toFile())
-                                success = true
-                                logger.info("[SessionManager] Rejected (recreated): $path")
-                            }
-                            else -> {
-                                logger.warn("[SessionManager] Reject refused: original content is unknown for $path")
-                            }
-                        }
-
-                        if (success) {
-                            pendingDiffs.remove(path, entry)
-                            createSystemLabel("OpenCode Rejected: $path")
-                            if (entry.isNewFile) {
-                                lastKnownFileStates.remove(path)
-                            } else {
-                                lastKnownFileStates[path] = beforeContent
-                            }
-                        }
-                    } catch (e: Exception) {
-                        logger.error("[SessionManager] Reject failed: $path", e)
+                    if (!stillCurrent() || !vf.isValid || vf.path != absolute || vf.modificationStamp != stamp) {
+                        return@runWriteAction
                     }
+                    val document = FileDocumentManager.getInstance().getCachedDocument(vf)
+                    if (document != null && document.text != expectedDocument) return@runWriteAction
+                    if (PathUtil.checkedPath(workspaceRoots(), absolute) != target) return@runWriteAction
+                    val now = Files.readAttributes(target, BasicFileAttributes::class.java)
+                    if (before.fileKey() != now.fileKey() || before.size() != now.size() ||
+                        before.lastModifiedTime() != now.lastModifiedTime()) return@runWriteAction
+                    if (entry.isNewFile) vf.delete(this@SessionManager) else VfsUtil.saveText(vf, entry.beforeContent)
+                    finish()
+                    success = true
                 }
             }
-
-            onComplete?.invoke(success)
         }
+        return success
     }
 
     // ==================== Queries ====================

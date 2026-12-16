@@ -1,5 +1,6 @@
 package com.zhucanle.opencodev2.ide.session
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.runWriteAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.util.Disposer
@@ -36,10 +37,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
     }
 
     private fun reject(entry: DiffEntry): Boolean {
-        var result: Boolean? = null
-        manager.rejectDiff(entry) { result = it }
-        PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
-        return checkNotNull(result)
+        return awaitResult { manager.rejectDiff(entry, it) }
     }
 
     private fun createFile(name: String, content: String): VirtualFile {
@@ -143,9 +141,14 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         return manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 1, status)), snapshot).single()
     }
 
-    private fun accept(entry: DiffEntry): Boolean {
+    private fun accept(entry: DiffEntry): Boolean = awaitResult { manager.acceptDiff(entry, it) }
+
+    private fun awaitResult(start: ((Boolean) -> Unit) -> Unit): Boolean {
         var accepted: Boolean? = null
-        manager.acceptDiff(entry) { accepted = it }
+        start {
+            ApplicationManager.getApplication().assertIsDispatchThread()
+            accepted = it
+        }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
         while (accepted == null && System.nanoTime() < deadline) {
             PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
@@ -160,6 +163,78 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         createFile("unrelated", "user edit")
         assertTrue(accept(pending("-A", "modified")))
         assertEquals("-A", git("diff", "--cached", "--name-only"))
+    }
+
+    fun testAcceptRefusesReplacingIndexedDirectoryWithFile() {
+        git("init")
+        val child = File(directory, "foo/a.txt")
+        child.parentFile.mkdir()
+        child.writeText("tracked")
+        git("add", "foo/a.txt")
+        assertTrue(child.parentFile.deleteRecursively())
+        createFile("foo", "AI edit")
+        val entry = pending("foo", "modified")
+        assertFalse(accept(entry))
+        assertSame(entry, manager.getDiffForFile("foo"))
+        assertEquals("foo/a.txt", git("ls-files"))
+    }
+
+    fun testAcceptRefusesReplacingIndexedAncestorWithDirectory() {
+        git("init")
+        val ancestor = File(directory, "foo")
+        ancestor.writeText("tracked")
+        git("add", "foo")
+        assertTrue(ancestor.delete())
+        createFile("foo/sub/a.txt", "AI edit")
+        val entry = pending("foo/sub/a.txt", "modified")
+        assertFalse(accept(entry))
+        assertSame(entry, manager.getDiffForFile(entry.file))
+        assertEquals("foo", git("ls-files"))
+    }
+
+    fun testAcceptAllowsIndexedSiblingsWithCommonPrefixes() {
+        git("init")
+        createFile("dir/sub/a", "original")
+        createFile("dir/sub/ab", "original")
+        createFile("dir/s", "original")
+        git("add", "dir")
+        File(directory, "dir/sub/ab").writeText("user edit")
+        File(directory, "dir/sub/a").writeText("AI edit")
+        assertTrue(accept(pending("dir/sub/a", "modified")))
+        assertEquals("AI edit", git("show", ":dir/sub/a"))
+        assertEquals("original", git("show", ":dir/sub/ab"))
+    }
+
+    fun testQueuedRejectRefusesScopeSwitchEvenForUnversionedEntry() {
+        val file = createFile("queued.txt", "AI edit")
+        val entry = DiffEntry(file.path, FileDiff(file.path, "", 1, 1, "modified"),
+            resolvedBefore = "original", resolvedAfter = "AI edit")
+        val result = awaitResult { complete ->
+            runWriteAction {
+                manager.rejectDiff(entry, complete)
+                manager.activeBasePath = File(directory, "other").path
+                manager.activeBasePath = directory.path
+            }
+        }
+        assertFalse(result)
+        assertEquals("AI edit", File(file.path).readText())
+    }
+
+    fun testLargeDeletedDirectoryDoesNotBlockIndexInspection() {
+        git("init")
+        File(directory, "blob").writeText("x")
+        val hash = git("hash-object", "-w", "blob")
+        val update = ProcessBuilder("git", "update-index", "--index-info").directory(directory).start()
+        update.outputStream.bufferedWriter().use { writer ->
+            repeat(5000) { writer.write("100644 $hash\tfoo/${"a".repeat(100)}$it\n") }
+        }
+        assertEquals(0, update.waitFor())
+        val entry = pending("foo", "deleted")
+        val start = System.nanoTime()
+        assertFalse(accept(entry))
+        assertTrue("Index inspection hit the process timeout", System.nanoTime() - start < TimeUnit.SECONDS.toNanos(4))
+        assertSame(entry, manager.getDiffForFile("foo"))
+        assertEquals(5000, git("ls-files").lines().size)
     }
 
     fun testIndexLockKeepsDeletionPending() {
@@ -216,16 +291,18 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         val external = File(directory, "outside").apply { mkdir() }
         val path = File(parent, "deleted.txt").path
         val entry = DiffEntry(path, FileDiff(path, "", 0, 1, "deleted"), resolvedBefore = "original")
-        var result: Boolean? = null
-        manager.rejectDiff(entry) { result = it }
-        assertTrue(parent.delete())
-        Files.createSymbolicLink(parent.toPath(), external.toPath())
         try {
-            PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+            val result = awaitResult { complete ->
+                runWriteAction {
+                    manager.rejectDiff(entry, complete)
+                    assertTrue(parent.delete())
+                    Files.createSymbolicLink(parent.toPath(), external.toPath())
+                }
+            }
             assertFalse(File(external, "deleted.txt").exists())
             assertEquals(false, result)
         } finally {
-            Files.delete(parent.toPath())
+            Files.deleteIfExists(parent.toPath())
         }
     }
 
