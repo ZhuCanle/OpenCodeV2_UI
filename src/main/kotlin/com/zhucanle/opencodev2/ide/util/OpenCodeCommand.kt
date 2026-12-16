@@ -33,9 +33,10 @@ object OpenCodeCommand {
             "Choose a CLI and working directory without control characters."
         }
         val batch = OpenCodeCliResolver.batch(path)
+        val flags = if (cont) " --continue" else ""
         if (shell == Shell.WSL) {
-            WorkspacePaths.wslPath(path)
             require(batch || path.endsWith(".exe", true)) { "Choose a Windows .exe or .cmd CLI for WSL interop." }
+            return wslLaunch(path, root, batch) + flags
         }
         require(!batch || root?.startsWith("//") != true) {
             "CMD cannot run a wrapper in a UNC directory. Map a drive or use a native Windows executable."
@@ -45,20 +46,35 @@ object OpenCodeCommand {
             shell == Shell.CMD -> cmdLiteral(path)
             shell == Shell.POWERSHELL && !safe.matches(path) ->
                 if (simpleSpaces.matches(path)) "& \"$path\"" else "& ${powerShellLiteral(path)}"
-            shell == Shell.WSL -> posix(WorkspacePaths.wslPath(path))
             else -> posix(path)
         }
         val prefix = when {
             root == null -> ""
-            shell == Shell.WSL -> {
-                "if cd -- ${posix(root)} && ${posix(windowsCmd(shell))} /d /c exit 0; then :; " +
-                    "else echo 'Enable WSL interop and mount Windows drives under /mnt.' >&2; false; fi && "
-            }
             shell == Shell.CMD -> "cd /d ${cmdLiteral(root)} && "
             shell == Shell.POWERSHELL -> "Set-Location -LiteralPath ${powerShellLiteral(root)} -ErrorAction Stop; "
             else -> "cd -- ${posix(root)} && "
         }
-        return prefix + launch + if (cont) " --continue" else ""
+        return prefix + launch + flags
+    }
+
+    // The distribution's login shell may be fish. Only /bin/sh parses the script; the outer
+    // shell sees literal positional arguments with forward slashes, never interpolated source.
+    private fun wslLaunch(path: String, root: String?, batch: Boolean): String {
+        val mounted = WorkspacePaths.wslPath(path)
+        if (!batch && root == null) return posix(mounted)
+        val cli = if (batch) cmdLiteral(path).replace('\\', '/') else mounted
+        val setup = "dir=\"\$1\"; cmd=\"\$2\"; cli=\"\$3\"; shift 3; " +
+            "if ! cd -- \"\$dir\" || ! \"\$cmd\" /d /c exit 0; then " +
+            "echo \"Enable WSL interop and mount Windows drives under /mnt.\" >&2; exit 1; fi; "
+        val launch = if (batch) {
+            // Convert separators inside sh: fish and sh handle backslashes in literals differently.
+            "export WSLENV=\"OPENCODE_WRAPPER:\${WSLENV-}\"; " +
+                "OPENCODE_WRAPPER=\"\$(printf %s \"\$cli\" | tr / \"\\134\")\" || exit 1; " +
+                "export OPENCODE_WRAPPER; exec \"\$cmd\" /d /v:off /c if 1==1 %OPENCODE_WRAPPER% \"\$@\""
+        } else {
+            "exec \"\$cli\" \"\$@\""
+        }
+        return "/bin/sh -c '$setup$launch' opencode ${posix(root ?: ".")} ${posix(windowsCmd(Shell.WSL))} ${posix(cli)}"
     }
 
     private fun posix(path: String) = when {
@@ -67,7 +83,12 @@ object OpenCodeCommand {
         else -> "'${path.replace("'", "'\\''")}'"
     }
 
-    private fun powerShellLiteral(path: String) = "'${path.replace("'", "''")}'"
+    private fun powerShellLiteral(path: String): String {
+        // PowerShell tokenizes smart apostrophes as delimiters. Reconstruct them as data.
+        val literal = "'${path.replace("'", "''")}'"
+        val escaped = Regex("[‘’‚‛]").replace(literal) { "' + [char]${it.value.single().code} + '" }
+        return if (escaped == literal) literal else "($escaped)"
+    }
 
     private fun cmdLiteral(path: String): String {
         require(path.none { it in "\"%!" }) { "Choose a path without quotes, % or ! for CMD." }
@@ -87,14 +108,12 @@ object OpenCodeCommand {
         return when (shell) {
             Shell.CMD -> "${cmdLiteral(cmd)} $args $literal"
             Shell.POWERSHELL -> "& ${powerShellLiteral(cmd)} --% $args $literal"
-            Shell.POSIX, Shell.WSL -> {
+            Shell.POSIX -> {
                 // Interop reconstructs a Windows command line from argv. Carry the quoted path as
                 // data so neither CRT escaping nor MSYS path conversion rewrites it.
-                val env = if (shell == Shell.WSL) "WSLENV=\"OPENCODE_WRAPPER:\${WSLENV-}\""
-                    else "MSYS2_ARG_CONV_EXCL='*'"
-                "$env OPENCODE_WRAPPER=${posix(literal)} ${posix(cmd)} $args %OPENCODE_WRAPPER%"
+                "MSYS2_ARG_CONV_EXCL='*' OPENCODE_WRAPPER=${posix(literal)} ${posix(cmd)} $args %OPENCODE_WRAPPER%"
             }
-            Shell.UNKNOWN -> throw IllegalArgumentException("Select CMD, PowerShell, Bash or WSL for the npm wrapper.")
+            else -> throw IllegalArgumentException("Select CMD, PowerShell, Bash or WSL for the npm wrapper.")
         }
     }
 }

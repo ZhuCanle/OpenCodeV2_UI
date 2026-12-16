@@ -9,6 +9,12 @@ import org.junit.Test
  */
 class OpenCodeCommandTest {
     @Test
+    fun smartApostrophesNeverTerminatePowerShellLiterals() {
+        val command = OpenCodeCommand.tui("D:/O’Brien/opencode.exe", true, OpenCodeCommand.Shell.POWERSHELL,
+            "D:/‘test’/repo")
+        org.junit.Assert.assertFalse(command, command.any { it in "‘’" })
+    }
+    @Test
     fun onlyExecutableDeterminesShell() {
         assertEquals(OpenCodeCommand.Shell.POSIX,
             OpenCodeCommand.detectShell("\"C:/Users/wsluser/Git Bash/bin/bash.exe\" --login -i"))
@@ -44,7 +50,7 @@ class OpenCodeCommandTest {
         val command = OpenCodeCommand.tui("D:/tools/cli.cmd", true, OpenCodeCommand.Shell.WSL, "D:/A&B")
         org.junit.Assert.assertTrue(command, command.contains("/System32/cmd.exe"))
         org.junit.Assert.assertTrue(command, command.contains("WSL interop"))
-        org.junit.Assert.assertTrue(command, command.contains("cd -- '/mnt/d/A&B'"))
+        org.junit.Assert.assertTrue(command, command.contains("'/mnt/d/A&B'"))
     }
 
     @Test

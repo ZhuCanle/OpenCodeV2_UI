@@ -340,7 +340,7 @@ class OpenCodeService internal constructor(
                 val sessionId = event.sessionID
                 // Location-scoped as well, so it also proves ownership (e.g. after a reconnect).
                 publish { ownedSessions.add(sessionId) }
-                val mapping = workspace(context)?.takeIf { context.remoteRoot != null }
+                val mapping = workspace(context)
                 val edits = if (mapping == null) event.files else event.files.mapNotNull(mapping::serviceFile)
                 edits.forEach { sessionManager.onFileEdited(sessionId, it, current) }
                 // The step can arrive after onTurnEnd froze the snapshot. Carry its scoped file
@@ -416,8 +416,8 @@ class OpenCodeService internal constructor(
             try {
                 if (!manager.isCurrentTurn(snapshot)) return@submit
                 val wire = client.getSessionDiff(sessionId, paths.serviceRoot, snapshot.userMessageId)
-                val diffs = if (context.remoteRoot == null) wire else wire.mapNotNull { diff ->
-                    paths.serviceFile(diff.file)?.let { diff.copy(file = it) }
+                val diffs = wire.mapNotNull { diff ->
+                    paths.serviceFile(diff.file)?.let { if (it == diff.file) diff else diff.copy(file = it) }
                 }
                 if (!manager.isCurrentTurn(snapshot)) return@submit
                 val candidates = manager.currentCandidates(snapshot)

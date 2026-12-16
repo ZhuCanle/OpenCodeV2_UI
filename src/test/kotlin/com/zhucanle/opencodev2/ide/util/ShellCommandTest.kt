@@ -17,7 +17,7 @@ class ShellCommandTest {
     @Test
     fun nativeShellsKeepLiteralArgumentsAndDirectory() {
         assumeFalse(PathUtil.isWindows())
-        val dir = temp.newFolder("中文 A&B \$Team 'repo")
+        val dir = temp.newFolder("中文 A&B \$Team 'repo O’Brien ‘left’ ‚ ‛")
         val cli = File(dir, "opencode").apply {
             writeText(
                 "#!/bin/sh\n" +
@@ -27,7 +27,8 @@ class ShellCommandTest {
             check(setExecutable(true))
         }
         assertEquals(45678, OpenCodeServiceDiscovery.discover(cli.path)?.port)
-        for (shell in listOf("/bin/bash", "/bin/zsh", "/bin/sh").filter { File(it).canExecute() }) {
+        val shells = nativeShells() + listOfNotNull(System.getenv("OPENCODE_TEST_PWSH"))
+        for (shell in shells) {
             val command = OpenCodeCommand.tui(cli.path, true, OpenCodeCommand.detectShell(shell), dir.path)
             val result = run(listOf(shell, "-c", command))
             assertEquals(listOf(dir.canonicalPath, cli.path, "1", "--continue"), result.lines())
@@ -35,9 +36,44 @@ class ShellCommandTest {
     }
 
     @Test
+    fun wslOuterShellPassesLiteralArgumentsToExplicitInterpreter() {
+        assumeFalse(PathUtil.isWindows())
+        val root = temp.newFolder("O’Brien '中文 A&B \$Team")
+        val cmd = File(temp.root, "cmd.exe").apply {
+            writeText(
+                "#!/bin/sh\nif [ \"\$3\" = exit ]; then exit 0; fi\n" +
+                    "pwd -P\nprintf '%s\\n' \"\$OPENCODE_WRAPPER\" \"\$@\"\n"
+            )
+            check(setExecutable(true))
+        }
+        val path = "D:/${root.name}"
+        val command = OpenCodeCommand.tui("$path/opencode.cmd", true, OpenCodeCommand.Shell.WSL, path)
+        assertTrue(command, command.startsWith("/bin/sh -c "))
+        val probe = command.replace("/mnt/c/Windows/System32/cmd.exe", cmd.path)
+            .replace("/mnt/d", root.parent)
+        val native = File(root, "opencode.exe").apply {
+            writeText("#!/bin/sh\npwd -P\nprintf '%s\\n' \"\$0\" \"\$#\" \"\$@\"\n")
+            check(setExecutable(true))
+        }
+        val nativeProbe = OpenCodeCommand.tui("$path/opencode.exe", true, OpenCodeCommand.Shell.WSL, path)
+            .replace("/mnt/c/Windows/System32/cmd.exe", cmd.path)
+            .replace("/mnt/d", root.parent)
+        val shells = nativeShells() + listOfNotNull(System.getenv("OPENCODE_TEST_FISH"))
+        for (shell in shells) {
+            val result = run(listOf(shell, "-c", probe))
+            assertEquals(shell, listOf(root.canonicalPath, "\"D:\\${root.name}\\opencode.cmd\"",
+                "/d", "/v:off", "/c", "if", "1==1", "%OPENCODE_WRAPPER%", "--continue"), result.lines())
+            assertEquals(shell, listOf(root.canonicalPath, native.path, "1", "--continue"),
+                run(listOf(shell, "-c", nativeProbe)).lines())
+        }
+    }
+
+    private fun nativeShells() = listOf("/bin/bash", "/bin/zsh", "/bin/sh").filter { File(it).canExecute() }
+
+    @Test
     fun windowsWrapperAndDiscoveryUseTheSameScript() {
         assumeTrue(PathUtil.isWindows())
-        val dir = temp.newFolder("中文 A&B \$Team 'repo")
+        val dir = temp.newFolder("中文 A&B \$Team 'repo O’Brien ‘left’")
         val cli = File(dir, "opencode.cmd").apply {
             writeText("@echo off\r\nif \"%1:%2:%3\"==\"service:status:\" echo http://127.0.0.1:45678\r\n" +
                 "echo %1:%2:%3\r\n" +
@@ -50,7 +86,7 @@ class ShellCommandTest {
             listOf("pwsh.exe", "-NoProfile", "-EncodedCommand"),
             listOf("C:/Program Files/Git/bin/bash.exe", "-s"),
             listOf("C:/cygwin64/bin/bash.exe", "-s"),
-            listOf("wsl.exe", "--exec", "bash", "-s")
+            listOf("wsl.exe")
         )
         for (args in shells) {
             val shell = args.first()
@@ -60,7 +96,7 @@ class ShellCommandTest {
             val command = OpenCodeCommand.tui(cli.path, true, OpenCodeCommand.detectShell(shell), dir.path)
             // Avoid passing a line with embedded quotes through another CRT quoting layer.
             val result = when (args.last()) {
-                "-s" -> run(args, command)
+                "-s", "wsl.exe" -> run(args, command)
                 "-EncodedCommand" -> run(args + java.util.Base64.getEncoder()
                     .encodeToString(command.toByteArray(Charsets.UTF_16LE)))
                 else -> run(args + "%OPENCODE_TEST_LINE%", envLine = command)

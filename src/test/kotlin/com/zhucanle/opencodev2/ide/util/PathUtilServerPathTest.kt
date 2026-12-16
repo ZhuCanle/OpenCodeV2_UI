@@ -11,6 +11,15 @@ import org.junit.Test
  */
 class PathUtilServerPathTest {
     @Test
+    fun literalPosixBackslashCannotClaimAnotherFile() {
+        val paths = WorkspacePaths("D:/repo", "/srv/repo")
+        assertEquals(null, paths.serviceFile("a\\b.kt"))
+        assertEquals(null, paths.serviceFile("/srv/repo/a\\b.kt"))
+        assertEquals(false, WorkspacePaths.absolute("/srv/a\\b"))
+        assertEquals(false, WorkspacePaths.sameServiceDirectory("/srv/a\\b", "/srv/a/b"))
+        assertEquals("a/b.kt", WorkspacePaths("/repo", "C:/repo").serviceFile("C:\\repo\\a\\b.kt"))
+    }
+    @Test
     fun explicitMappingOnlyAcceptsDescendants() {
         val paths = WorkspacePaths("D:\\中文 A&B", "/srv/repo")
         assertEquals("src/Test.kt", paths.serviceFile("/srv/repo/src/Test.kt"))

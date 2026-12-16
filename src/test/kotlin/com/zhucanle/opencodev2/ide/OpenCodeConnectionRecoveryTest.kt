@@ -72,7 +72,8 @@ class OpenCodeConnectionRecoveryTest : BasePlatformTestCase() {
             assertEquals(listOf("directory=/srv/repo", "directory=/srv/repo"), server.workspaceQueries.toList())
             assertEquals(dir.path, manager.activeBasePath)
             manager.onTurnStart("mapped")
-            service.handleEvent(SessionStepEndedEvent("mapped", files = listOf("/srv/repo/a.kt", "/srv/other/b.kt")))
+            service.handleEvent(SessionStepEndedEvent("mapped",
+                files = listOf("/srv/repo/a.kt", "/srv/other/b.kt", "dir\\alias.kt")))
             assertEquals(setOf("a.kt"), manager.onTurnEnd("mapped")?.serverEditedFiles)
         } finally {
             dir.deleteRecursively()

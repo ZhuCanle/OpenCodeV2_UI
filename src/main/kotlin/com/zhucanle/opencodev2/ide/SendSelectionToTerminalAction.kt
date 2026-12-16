@@ -2,6 +2,8 @@ package com.zhucanle.opencodev2.ide
 
 import com.zhucanle.opencodev2.ide.util.PathUtil
 
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
@@ -32,12 +34,23 @@ class SendSelectionToTerminalAction : AnAction() {
 
         val textToSend = StringBuilder()
 
-        if (editor != null) {
-            val file = e.getData(CommonDataKeys.VIRTUAL_FILE)
-            val relativePath = file?.let { openCodeService.sessionManager.referencePath(it.path) }
+        fun reference(file: VirtualFile): String? {
+            val path = openCodeService.sessionManager.referencePath(file.path)
+            if (path.any { it.isISOControl() || it in "\"\u2028\u2029" }) {
+                NotificationGroupManager.getInstance().getNotificationGroup("OpenCodeV2")
+                    .createNotification(
+                        "Cannot send reference",
+                        "The selected reference contains a double quote, line break or control character.",
+                        NotificationType.WARNING
+                    ).notify(project)
+                return null
+            }
+            return formatPathReference(path)
+        }
 
-            if (relativePath != null) {
-                val referencePath = formatPathReference(relativePath)
+        if (editor != null) {
+            e.getData(CommonDataKeys.VIRTUAL_FILE)?.let { file ->
+                val referencePath = reference(file) ?: return
                 if (editor.selectionModel.hasSelection()) {
                     // Editor selection: only @path#Lstart-end (NO content)
                     val selectionModel = editor.selectionModel
@@ -56,8 +69,7 @@ class SendSelectionToTerminalAction : AnAction() {
             val focusedFile = e.getData(CommonDataKeys.VIRTUAL_FILE)
             val normalizedSelection = normalizeProjectSelection(virtualFiles, focusedFile)
             for (file in normalizedSelection) {
-                val relativePath = openCodeService.sessionManager.referencePath(file.path)
-                val referencePath = formatPathReference(relativePath)
+                val referencePath = reference(file) ?: return
                 textToSend.append("@$referencePath ")
             }
         }

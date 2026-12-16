@@ -9,6 +9,9 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.impl.SimpleDataContext
 import com.intellij.testFramework.replaceService
 import com.intellij.testFramework.PlatformTestUtil
+import com.intellij.testFramework.LightVirtualFile
+import com.intellij.notification.Notification
+import com.intellij.notification.Notifications
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -26,7 +29,7 @@ class SendSelectionToTerminalActionTest : BasePlatformTestCase() {
     override fun setUp() {
         super.setUp()
         pasted = CopyOnWriteArrayList()
-        service = OpenCodeService(project, ConnectionAdapters(writer = {
+        service = OpenCodeService(project, ConnectionAdapters(schedule = { _, job -> job.run() }, writer = {
             TerminalTextWriter { text -> pasted.add(text) }
         }))
         project.replaceService(OpenCodeService::class.java, service, testRootDisposable)
@@ -98,6 +101,33 @@ class SendSelectionToTerminalActionTest : BasePlatformTestCase() {
         val event = AnActionEvent.createFromDataContext("place", null, data)
         SendSelectionToTerminalAction().update(event)
         assertFalse(event.presentation.isEnabled)
+    }
+
+    fun testUnsafeReferenceRejectsWholeSelectionWithFeedback() {
+        val warnings = mutableListOf<String>()
+        project.messageBus.connect(testRootDisposable).subscribe(Notifications.TOPIC, object : Notifications {
+            override fun notify(notification: Notification) {
+                if (notification.groupId == "OpenCodeV2") {
+                    warnings.add(notification.content)
+                    notification.expire()
+                }
+            }
+        })
+        val names = listOf("bad\nline", "bad\"quote", "bad\rreturn", "escape\u001b", "bad\u2028line")
+        for (name in names) {
+            val files = arrayOf<com.intellij.openapi.vfs.VirtualFile>(LightVirtualFile("good"), LightVirtualFile(name))
+            val data = SimpleDataContext.builder().add(CommonDataKeys.PROJECT, project)
+                .add(CommonDataKeys.VIRTUAL_FILE_ARRAY, files).build()
+            SendSelectionToTerminalAction().actionPerformed(AnActionEvent.createFromDataContext("place", null, data))
+        }
+        myFixture.configureByText("safe.kt", "line\n")
+        val editorData = SimpleDataContext.builder().add(CommonDataKeys.PROJECT, project)
+            .add(CommonDataKeys.EDITOR, myFixture.editor)
+            .add(CommonDataKeys.VIRTUAL_FILE, LightVirtualFile("unsafe\neditor.kt")).build()
+        SendSelectionToTerminalAction().actionPerformed(AnActionEvent.createFromDataContext("place", null, editorData))
+        PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+        assertEquals(names.size + 1, warnings.count { "reference" in it })
+        assertEmpty(pasted)
     }
 
     /** The action schedules the paste via a short delayed retry loop, so pump events until it lands. */

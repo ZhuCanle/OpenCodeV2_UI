@@ -4,6 +4,7 @@ package com.zhucanle.opencodev2.ide.util
 internal class WorkspacePaths(local: String, remote: String? = null) {
     val localRoot = PathUtil.toSystemIndependentPath(local)
     val serviceRoot = PathUtil.toOpenCodeServerPath(remote ?: local)
+    private val mapped = remote != null
 
     fun terminalRoot(shell: OpenCodeCommand.Shell): String {
         require(!localRoot.startsWith("//") || shell == OpenCodeCommand.Shell.POWERSHELL) {
@@ -16,7 +17,11 @@ internal class WorkspacePaths(local: String, remote: String? = null) {
 
     /** Only translate absolute service paths under the configured root. Never rebase an escape. */
     fun serviceFile(file: String): String? {
-        val path = PathUtil.toOpenCodeServerPath(file)
+        // Downstream VFS and review keys normalize backslashes. A POSIX literal would alias
+        // another file, even when the IDE and service use the same local root.
+        if ('\\' in file && !windows(serviceRoot)) return null
+        if (!mapped) return file
+        val path = if (windows(serviceRoot)) PathUtil.toOpenCodeServerPath(file) else file
         val relative = when {
             path.startsWith('/') || drive.containsMatchIn(path) -> descendant(serviceRoot, path) ?: return null
             else -> path
@@ -42,6 +47,7 @@ internal class WorkspacePaths(local: String, remote: String? = null) {
 
         fun absolute(path: String): Boolean {
             val value = PathUtil.toOpenCodeServerPath(path)
+            if ('\\' in path && !windows(value)) return false
             return (value.startsWith('/') || drive.containsMatchIn(value)) &&
                 value.split('/').none { it == ".." || it == "." } &&
                 (!value.startsWith("//") || Regex("^//[^/]+/[^/]+").containsMatchIn(value))
@@ -60,10 +66,11 @@ internal class WorkspacePaths(local: String, remote: String? = null) {
         }
 
         fun sameServiceDirectory(a: String, b: String, local: Boolean = false): Boolean {
+            val service = PathUtil.toOpenCodeServerPath(b)
+            if (!windows(service) && ('\\' in a || '\\' in b)) return false
             if (local) return PathUtil.sameDirectory(a, b)
             val left = PathUtil.toOpenCodeServerPath(a).trimEnd('/')
-            val right = PathUtil.toOpenCodeServerPath(b).trimEnd('/')
-            return left.equals(right, ignoreCase = windows(PathUtil.toOpenCodeServerPath(b)))
+            return left.equals(service.trimEnd('/'), ignoreCase = windows(service))
         }
     }
 }
