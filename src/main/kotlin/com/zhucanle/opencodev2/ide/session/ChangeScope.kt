@@ -57,13 +57,12 @@ internal class ChangeScope(
     fun classify(absolutePath: String): Verdict {
         val path = PathUtil.toSystemIndependentPath(absolutePath)
         // VFS events are application-wide, including metadata from unrelated repositories.
-        if (roots().none { it.isNotBlank() && PathUtil.isUnder(it, path) }) return Verdict.IGNORE_OUTSIDE
+        if (roots().none { PathUtil.isUnderVfsRoot(it, path) }) return Verdict.IGNORE_OUTSIDE
         val gitRelative = gitMetadataRelativePath(path)
         if (gitRelative != null) {
             noteGitMetadata(gitRelative)
             return Verdict.IGNORE_METADATA
         }
-        if (!isOwned(path)) return Verdict.IGNORE_OUTSIDE
         if (now() < gitOperationUntil) {
             gitTouchedAt[path] = now()
             return Verdict.IGNORE_GIT_OPERATION

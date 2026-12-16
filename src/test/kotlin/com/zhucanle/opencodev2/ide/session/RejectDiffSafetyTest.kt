@@ -183,6 +183,59 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         assertFalse(vf.isValid)
     }
 
+    fun testLateDeletionRevokesFrozenCreation() = checkRecreatedAfterTurn(false)
+
+    fun testNextTurnDoesNotRevalidateRevokedCreation() = checkRecreatedAfterTurn(true)
+
+    private fun checkRecreatedAfterTurn(startNext: Boolean) {
+        val name = "created.txt"
+        val parent = checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByIoFile(directory))
+        assertTrue(parent.children.isEmpty())
+        manager.onTurnStart("s")
+        val original = createFile(name, "AI edit")
+        manager.onFileEdited("s", name)
+        val snapshot = checkNotNull(manager.onTurnEnd("s")).copy(baselineLabel = null)
+        assertTrue(name in snapshot.aiCreatedFiles)
+        runWriteAction { original.delete(this) }
+        val replacement = createFile(name, "user replacement")
+        if (startNext) manager.onTurnStart("next")
+        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot,
+            manager.getLiveVfsChangedFiles(), manager.getLiveAiCreatedFiles()).single()
+        assertFalse(reject(entry))
+        assertEquals("user replacement", File(replacement.path).readText())
+    }
+
+    fun testDeletionAfterPublicationInvalidatesIdenticalRecreation() {
+        val vf = createFile("published.txt", "same")
+        val name = vf.name
+        val snapshot = TurnSnapshot(1, setOf(name), setOf(name), setOf(name), emptySet(), null)
+        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot).single()
+        assertTrue(entry.isNewFile)
+        runWriteAction { vf.delete(this) }
+        val replacement = createFile(name, "same")
+        assertFalse(reject(entry))
+        assertEquals("same", File(replacement.path).readText())
+    }
+
+    fun testVfsWriteAndDeleteUseFrozenTextInsteadOfReadingLiveDisk() {
+        val saved = createFile("saved.txt", "baseline")
+        val deleted = createFile("deleted.txt", "baseline")
+        val names = setOf(saved.name, deleted.name)
+        manager.updateKnownState(names.toList())
+        manager.onTurnStart("s")
+        names.forEach { manager.onFileEdited("s", it) }
+        // An unrefreshed disk write must not become the turn's original during an EDT callback.
+        names.forEach { File(directory, it).writeText("external") }
+        runWriteAction {
+            VfsUtil.saveText(saved, "AI edit")
+            deleted.delete(this)
+        }
+        val snapshot = checkNotNull(manager.onTurnEnd("s")).copy(baselineLabel = null)
+        assertTrue(snapshot.existedBefore.containsAll(names))
+        val entries = manager.getProcessedDiffs(emptyList(), snapshot)
+        assertEquals(names.associateWith { "baseline" }, entries.associate { it.file to it.resolvedBefore })
+    }
+
     fun testRejectRefusesOversizedOriginalForDeletion() {
         val path = File(directory, "large.txt")
         val entry = DiffEntry(path.path, FileDiff(path.path, "", 0, 1, "deleted"),

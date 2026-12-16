@@ -100,6 +100,14 @@ object PathUtil {
      */
     fun isUnder(basePath: String?, path: String): Boolean = isUnder(basePath, path, isWindows())
 
+    /** VFS paths already identify a tree. Never resolve aliases on the EDT to claim another tree's events. */
+    internal fun isUnderVfsRoot(root: String, path: String): Boolean {
+        if (root.isBlank()) return false
+        val base = toSystemIndependentPath(root).trimEnd('/')
+        val ignoreCase = isWindows()
+        return path.equals(base, ignoreCase) || path.startsWith("$base/", ignoreCase)
+    }
+
     /** [isUnder] with an explicit casing rule, so Windows behaviour is testable anywhere. */
     internal fun isUnder(basePath: String?, path: String, caseInsensitive: Boolean): Boolean {
         if (basePath.isNullOrBlank() || path.isBlank()) return false

@@ -4,6 +4,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 /**
  * Scope rules for VFS changes.
@@ -18,6 +20,22 @@ class ChangeScopeTest {
     private val other = "/repo/other"
     private var clock = 1_000_000L
     private val scope = ChangeScope(roots = { listOf(root) }, now = { clock })
+
+    @Test
+    fun vfsClassificationDoesNotFollowAnOutsideAliasIntoTheProject() {
+        if (File.separatorChar == '\\') return
+        val directory = Files.createTempDirectory("change-scope").toFile().canonicalFile
+        try {
+            val project = File(directory, "project").apply { mkdir() }
+            val alias = File(directory, "alias")
+            Files.createSymbolicLink(alias.toPath(), project.toPath())
+            val local = ChangeScope(roots = { listOf(project.path) })
+            assertEquals(ChangeScope.Verdict.IGNORE_OUTSIDE, local.classify(File(alias, ".git/MERGE_HEAD").path))
+            assertEquals(ChangeScope.Verdict.TRACK, local.classify(File(project, "source.txt").path))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
 
     @Test
     fun foreignGitMetadataDoesNotSuppressProjectEdits() {

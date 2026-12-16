@@ -74,7 +74,6 @@ open class SessionManager(private val project: Project) : Disposable {
         val serverEditedFiles = ConcurrentHashMap.newKeySet<String>()
         val aiCreatedFiles = ConcurrentHashMap.newKeySet<String>()
         val userEditedFiles = ConcurrentHashMap.newKeySet<String>()
-        val capturedBeforeContent = ConcurrentHashMap<String, String>()
         val existedBefore = ConcurrentHashMap.newKeySet<String>()
 
         /** Known file contents at the start of this turn (the 'Before' baseline). */
@@ -100,6 +99,30 @@ open class SessionManager(private val project: Project) : Disposable {
      */
     private val lateVfsChangedFiles = ConcurrentHashMap.newKeySet<String>()
     private val lateAiCreatedFiles = ConcurrentHashMap.newKeySet<String>()
+
+    // A deletion invalidates creation evidence for every turn already started, even when
+    // another session starts before the old diff arrives. Guarded by scopeLock.
+    private val deletedThroughTurn = LinkedHashMap<String, Int>()
+    private var evictedThroughTurn = 0
+
+    private fun creationRevoked(path: String, turn: Int): Boolean = synchronized(scopeLock) {
+        turn <= evictedThroughTurn || turn <= (deletedThroughTurn[path] ?: 0)
+    }
+
+    private fun revokeCreation(path: String) = synchronized(scopeLock) {
+        lateAiCreatedFiles.remove(path)
+        if (pendingDiffs[path]?.isNewFile == true) pendingDiffs.remove(path)
+        val turn = turnCounter.get()
+        if (turn == 0) return@synchronized
+        deletedThroughTurn.remove(path)
+        deletedThroughTurn[path] = turn
+        // Bound retained paths. Older in-flight turns lose deletion privileges on eviction.
+        if (deletedThroughTurn.size > 4096) {
+            val oldest = deletedThroughTurn.entries.first()
+            evictedThroughTurn = oldest.value
+            deletedThroughTurn.remove(oldest.key)
+        }
+    }
 
     private val lastKnownFileStates = FileSnapshotStore()
 
@@ -241,20 +264,21 @@ open class SessionManager(private val project: Project) : Disposable {
         }
         
         override fun beforeFileDeletion(event: VirtualFileEvent) {
-            captureContentBeforeChange(event.file, event.isFromRefresh)
+            noteExistingFile(event.file)
         }
         
         override fun beforeContentsChange(event: VirtualFileEvent) {
-            captureContentBeforeChange(event.file, event.isFromRefresh)
+            noteExistingFile(event.file)
         }
         
         override fun fileDeleted(event: VirtualFileEvent) {
             // The VirtualFile is already invalid here, so classify its path directly.
-            if (changeScope.classify(event.file.path) != ChangeScope.Verdict.TRACK) return
+            val verdict = changeScope.classify(event.file.path)
+            if (verdict != ChangeScope.Verdict.TRACK && verdict != ChangeScope.Verdict.IGNORE_GIT_OPERATION) return
             val path = PathUtil.relativizeToProject(currentBasePath(), event.file.path)
             lastKnownFileStates.update(path, FileState.Absent)
-            lateAiCreatedFiles.remove(path)
-            onVfsChange(event.file)
+            revokeCreation(path)
+            if (verdict == ChangeScope.Verdict.TRACK) onVfsChange(event.file)
         }
 
         override fun contentsChanged(event: VirtualFileEvent) {
@@ -271,18 +295,12 @@ open class SessionManager(private val project: Project) : Disposable {
     private fun turnNumbers(): String =
         turns.values.map { it.number }.sorted().joinToString(",").ifEmpty { "-" }
 
-    private fun captureContentBeforeChange(file: VirtualFile, fromRefresh: Boolean) {
+    private fun noteExistingFile(file: VirtualFile) {
         if (!acceptsChange(file) || file.isDirectory) return
         val path = PathUtil.relativizeToProject(currentBasePath(), file.path)
-        // A second write to a newly created file is not an original. Conversely a failed first
-        // capture still proves existence and must block deletion after a delete/create pair.
-        val pending = turns.values.filter { path !in it.aiCreatedFiles && it.existedBefore.add(path) }
-        if (pending.isEmpty()) return
-        // Refresh runs after an external write: disk already contains the AFTER image. Use the
-        // turn label or the frozen fallback instead of capturing the replacement as an original.
-        if (fromRefresh || file.length > MAX_SNAPSHOT_BYTES || file.fileType.isBinary) return
-        val original = readSnapshot(path) as? FileState.Text ?: return
-        pending.forEach { it.capturedBeforeContent[path] = original.content }
+        // VFS callbacks can run inside an EDT write action. Record only existence here;
+        // resolve text from the turn label or frozen cache on the diff worker.
+        turns.values.forEach { if (path !in it.aiCreatedFiles) it.existedBefore.add(path) }
     }
 
     private fun onVfsChange(file: VirtualFile?) {
@@ -369,7 +387,6 @@ open class SessionManager(private val project: Project) : Disposable {
             userEditedFiles = state.userEditedFiles.toSet(),
             baselineLabel = state.label,
             knownFileStates = state.knownAtStart,
-            capturedBeforeContent = HashMap(state.capturedBeforeContent),
             scopeVersion = state.scopeVersion,
             turnVersion = state.turnVersion,
             existedBefore = state.existedBefore.toSet(),
@@ -559,6 +576,7 @@ open class SessionManager(private val project: Project) : Disposable {
             val original = if (path in checkoutAbsent) FileState.Absent else originalState(path, snapshot)
             val before = (original as? FileState.Text)?.content
             val addition = after is FileState.Text && created && wire?.newFile != false &&
+                !creationRevoked(path, snapshot.turnNumber) &&
                 (original == FileState.Absent || (original == null && path !in snapshot.existedBefore))
             if (before == null && !addition && (wire == null || after == FileState.Absent)) return@mapNotNull null
             if (after is FileState.Text && before == after.content) return@mapNotNull null
@@ -582,6 +600,8 @@ open class SessionManager(private val project: Project) : Disposable {
         return synchronized(scopeLock) {
             if (version != scopeVersion.get() || generation != turnVersion.get()) return emptyList()
             filteredEntries.filter { entry ->
+                // A deletion can race the disk read above. Publish under the same lock as revocation.
+                if (entry.isNewFile && creationRevoked(entry.file, snapshot.turnNumber)) return@filter false
                 val pending = pendingDiffs[entry.file]
                 val duplicate = pending != null &&
                     pending.resolvedBefore == entry.resolvedBefore &&
@@ -669,7 +689,8 @@ open class SessionManager(private val project: Project) : Disposable {
     @VisibleForTesting
     fun resolveBeforeContent(relativePath: String, diff: FileDiff, snapshot: TurnSnapshot): String? {
         val original = originalState(relativePath, snapshot)
-        if (original == null && diff.newFile && relativePath in snapshot.aiCreatedFiles &&
+        if (original == null && diff.newFile && !creationRevoked(relativePath, snapshot.turnNumber) &&
+            relativePath in snapshot.aiCreatedFiles &&
             relativePath in snapshot.serverEditedFiles && relativePath !in snapshot.existedBefore) return ""
         return (original as? FileState.Text)?.content
     }
@@ -757,6 +778,7 @@ open class SessionManager(private val project: Project) : Disposable {
         val vf = fs.refreshAndFindFileByPath(absolute)
         fun stillCurrent(): Boolean {
             val pending = pendingDiffs[path]
+            if (entry.isNewFile && entry.scopeVersion != null && pending !== entry) return false
             return !project.isDisposed && isCurrentScope(version) && isCurrentScope(entry.scopeVersion) &&
                 (pending == null || pending == entry)
         }
@@ -909,6 +931,8 @@ open class SessionManager(private val project: Project) : Disposable {
         gapChangedFiles.clear()
         lateVfsChangedFiles.clear()
         lateAiCreatedFiles.clear()
+        deletedThroughTurn.clear()
+        evictedThroughTurn = 0
         lastKnownFileStates.clear()
     }
 
