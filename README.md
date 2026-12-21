@@ -192,10 +192,10 @@ The plugin uses a single terminal tab per project named **"OpenCode({port})"**.
 - In a split editor, select a pane or use its switch button to move the live terminal there.
   Only one pane displays it at a time.
 
-**Classic** is the default. To try **Reworked**, add `-Dopencode.experimental.reworked=true`
-under **Help → Edit Custom VM Options** and restart the IDE. If the required APIs are missing
-or creation fails, the plugin uses Classic. Reworked lacks OpenCode-specific clickable links.
-Remove the option and restart to return to Classic.
+New terminals follow the IDE's terminal engine setting (**Settings → Tools → Terminal**),
+including its default. Changing the setting leaves running sessions alone. The plugin uses
+**Classic** if it cannot read the preference or start **Reworked**. OpenCode-specific
+clickable file links are available only in Classic.
 
 ### Shell and workspace support
 

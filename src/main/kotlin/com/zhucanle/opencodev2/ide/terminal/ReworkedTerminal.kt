@@ -1,6 +1,5 @@
 package com.zhucanle.opencodev2.ide.terminal
 
-import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.ui.content.Content
@@ -15,6 +14,8 @@ internal class ReworkedTerminal private constructor(
     override val component: JComponent,
     override val preferredFocusableComponent: JComponent
 ) : TerminalBackend {
+    override val status = TerminalStatus(TerminalEngineChoice.REWORKED, TerminalEngineChoice.REWORKED)
+
     override fun launch(command: String) {
         val builder = api.newSender.invoke(view)
         api.send.invoke(api.execute.invoke(builder), command)
@@ -77,16 +78,19 @@ internal class ReworkedTerminal private constructor(
     }
 
     companion object {
-        fun tryCreate(
-            project: Project, wd: String, title: String,
-            loader: ClassLoader = ReworkedTerminal::class.java.classLoader
-        ): ReworkedTerminal? = try {
-            Api(loader).open(project, wd, title)
-        } catch (error: Throwable) {
-            if (error !is Exception && error !is LinkageError) throw error
-            Logger.getInstance(ReworkedTerminal::class.java)
-                .info("Reworked terminal unavailable (${error.javaClass.simpleName}); using Classic")
-            null
+        fun create(
+            project: Project, wd: String, title: String, loader: ClassLoader,
+            fallback: (TerminalFallback) -> TerminalBackend
+        ): TerminalBackend {
+            var reason = TerminalFallback.API_UNAVAILABLE
+            return try {
+                val api = Api(loader)
+                reason = TerminalFallback.CREATION_FAILED
+                api.open(project, wd, title)
+            } catch (error: Throwable) {
+                if (error !is Exception && error !is LinkageError) throw error
+                fallback(reason)
+            }
         }
     }
 }

@@ -87,7 +87,8 @@ class OpenCodeTerminalFileEditor internal constructor(
     }
 
     internal fun showTerminal(backend: TerminalBackend) {
-        display(backend.component, backend.preferredFocusableComponent, backend is ReworkedTerminal)
+        val reworked = backend.status.actual == TerminalEngineChoice.REWORKED
+        display(backend.component, backend.preferredFocusableComponent, reworked)
     }
 
     internal fun showSwitch() = display(switch, switch)
@@ -97,10 +98,10 @@ class OpenCodeTerminalFileEditor internal constructor(
         display(JLabel("OpenCode Terminal disconnected. Please close and reopen.", SwingConstants.CENTER), null)
     }
 
-    private fun display(content: JComponent, focus: JComponent?, experimental: Boolean = false) {
+    private fun display(content: JComponent, focus: JComponent?, reworked: Boolean = false) {
         panel.removeAll()
-        if (experimental) {
-            panel.add(JLabel("Experimental Reworked terminal: OpenCode file links are unavailable."), BorderLayout.NORTH)
+        if (reworked) {
+            panel.add(JLabel("Reworked terminal: OpenCode file links are unavailable."), BorderLayout.NORTH)
         }
         panel.add(content, BorderLayout.CENTER)
         focusTarget = focus

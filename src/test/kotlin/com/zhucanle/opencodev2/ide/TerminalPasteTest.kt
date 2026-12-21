@@ -2,7 +2,11 @@ package com.zhucanle.opencodev2.ide
 
 import com.zhucanle.opencodev2.ide.connection.ConnectionAdapters
 import com.zhucanle.opencodev2.ide.terminal.TtyTerminalTextWriter
-import com.zhucanle.opencodev2.ide.terminal.ReworkedTerminal
+import com.zhucanle.opencodev2.ide.terminal.TerminalEngineChoice.CLASSIC
+import com.zhucanle.opencodev2.ide.terminal.TerminalEngineChoice.REWORKED
+import com.zhucanle.opencodev2.ide.terminal.TerminalEngineChoice.UNAVAILABLE
+import com.zhucanle.opencodev2.ide.terminal.TerminalFallback
+import com.zhucanle.opencodev2.ide.terminal.TerminalStatus
 import com.zhucanle.opencodev2.ide.terminal.OpenCodeTerminalFileEditorProvider
 import com.zhucanle.opencodev2.ide.terminal.OpenCodeTerminalVirtualFile
 import com.zhucanle.opencodev2.ide.terminal.TerminalBackend
@@ -33,6 +37,7 @@ import javax.swing.SwingUtilities
 class TerminalPasteTest : BasePlatformTestCase() {
     fun testSplitHasIndependentHostsAndRestoresTheSessionOnClose() {
         val backend = object : TerminalBackend {
+            override val status = TerminalStatus(CLASSIC, CLASSIC)
             override val component = JPanel()
             override val preferredFocusableComponent = component
             override fun launch(command: String) = Unit
@@ -67,16 +72,76 @@ class TerminalPasteTest : BasePlatformTestCase() {
         assertEquals(1, backend.disposed)
     }
 
-    fun testUnavailableReworkedApiFallsBackBeforeCreatingAnyTab() {
-        val missing = object : ClassLoader(null) {}
-        assertNull(ReworkedTerminal.tryCreate(project, "/work", "test", missing))
+    enum class Engine { CLASSIC, REWORKED }
+
+    object Options {
+        @JvmStatic fun getInstance() = this
+        var terminalEngine = Engine.REWORKED
+    }
+
+    private fun runtime(options: Class<*> = Options::class.java, tabs: Class<*> = Tabs::class.java) =
+        object : ClassLoader(javaClass.classLoader) {
+            override fun loadClass(name: String): Class<*> = when (name) {
+                "org.jetbrains.plugins.terminal.TerminalOptionsProvider" -> options
+                "com.intellij.terminal.frontend.toolwindow.TerminalToolWindowTabsManager" -> tabs
+                else -> super.loadClass(name)
+            }
+        }
+
+    private var classicOpens = 0
+
+    private fun open(loader: ClassLoader): TerminalBackend =
+        TerminalBackend.create(project, "/work", "test", loader) {
+            classicOpens++
+            ShellTerminalWidget(project, JBTerminalSystemSettingsProvider(), testRootDisposable).asNewWidget()
+        }.also { Disposer.register(testRootDisposable, it) }
+
+    override fun tearDown() {
+        Options.terminalEngine = Engine.REWORKED
+        Tabs.current = null
+        super.tearDown()
+    }
+
+    fun testImplicitReworkedPreference() {
+        val loader = runtime()
+        Tabs.current = Tabs()
+        val backend = open(loader)
+        assertEquals(REWORKED, backend.status.actual)
+        assertEquals(0, classicOpens)
+        Options.terminalEngine = Engine.CLASSIC
+        assertEquals(TerminalStatus(CLASSIC, CLASSIC), open(loader).status)
+        assertEquals(1, classicOpens)
+        assertEquals(TerminalStatus(REWORKED, REWORKED), backend.status)
+        assertEquals(listOf("/work", "test", "detach"), Tabs.current?.events)
+    }
+
+    fun testMissingPreferenceOrTabMethodsUseClassic() {
+        assertEquals(TerminalStatus(UNAVAILABLE, CLASSIC, TerminalFallback.PREFERENCE_UNAVAILABLE),
+            open(runtime(options = Tabs::class.java)).status)
+        assertEquals(TerminalStatus(REWORKED, CLASSIC, TerminalFallback.API_UNAVAILABLE),
+            open(runtime(tabs = Options::class.java)).status)
+        assertEquals(2, classicOpens)
+    }
+
+    fun testMissingRuntimeProviderClassUsesClassic() {
+        val backend = open(object : ClassLoader(null) {})
+        assertEquals(TerminalStatus(UNAVAILABLE, CLASSIC, TerminalFallback.PREFERENCE_UNAVAILABLE), backend.status)
+        assertEquals(1, classicOpens)
+    }
+
+    fun testFailedCreationClosesTabOnceBeforeClassicFallback() {
+        val tabs = Tabs(failView = true)
+        Tabs.current = tabs
+        assertEquals(TerminalStatus(REWORKED, CLASSIC, TerminalFallback.CREATION_FAILED), open(runtime()).status)
+        assertEquals(listOf("/work", "test", "close"), tabs.events)
+        assertEquals(1, classicOpens)
     }
 
     fun testUnsupportedBackendSelectsClassicAndForwardsLaunchPasteAndClose() {
         val tty = FakeTtyConnector()
         val commands = mutableListOf<String>()
         var closed = false
-        val backend = TerminalBackend.create(project, "/work", "test", experimental = true) {
+        val backend = TerminalBackend.create(project, "/work", "test", runtime(tabs = Any::class.java)) {
             object : ShellTerminalWidget(project, JBTerminalSystemSettingsProvider(), testRootDisposable) {
                 override fun executeCommand(command: String) { commands.add(command) }
                 override fun getTtyConnector(): TtyConnector = tty
@@ -116,7 +181,7 @@ class TerminalPasteTest : BasePlatformTestCase() {
     }
 
     /** Public contract double; the adapter still performs its real lookup, detach and send sequence. */
-    class Tabs {
+    class Tabs(private val failView: Boolean = false) {
         companion object {
             var current: Tabs? = null
             @JvmStatic fun getInstance(project: Project): Tabs = checkNotNull(current)
@@ -131,8 +196,11 @@ class TerminalPasteTest : BasePlatformTestCase() {
         fun deferSessionStartUntilUiShown(value: Boolean) = apply { check(value) }
         fun createTab() = this
         fun detachTab(tab: Tabs) { events.add("detach") }
-        fun closeTab(tab: Tabs) { events.add("close") }
-        fun getView() = this
+        fun closeTab(tab: Tabs) {
+            events.add("close")
+            Disposer.dispose(tab.content)
+        }
+        fun getView() = apply { check(!failView) }
         fun getPreferredFocusableComponent() = panel
         fun createSendTextBuilder() = this
         fun shouldExecute() = apply { events.add("execute") }
@@ -145,16 +213,7 @@ class TerminalPasteTest : BasePlatformTestCase() {
         val tabs = Tabs()
         Tabs.current = tabs
         Disposer.register(tabs.content) { tabs.events.add("disposed") }
-        val loader = object : ClassLoader(javaClass.classLoader) {
-            override fun loadClass(name: String): Class<*> =
-                if (name == "com.intellij.terminal.frontend.toolwindow.TerminalToolWindowTabsManager") Tabs::class.java
-                else super.loadClass(name)
-        }
-        val backend = try {
-            checkNotNull(ReworkedTerminal.tryCreate(project, "/work", "test", loader))
-        } finally {
-            Tabs.current = null
-        }
+        val backend = TerminalBackend.create(project, "/work", "test", runtime()) { error("Unexpected Classic") }
         try {
             assertSame(tabs.panel, backend.component)
             assertFalse(backend.installLinks(project, "/work"))

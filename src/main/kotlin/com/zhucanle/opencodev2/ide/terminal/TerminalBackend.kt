@@ -15,6 +15,7 @@ import javax.swing.JComponent
 
 /** Owned by the terminal file, not an individual editor (moves recreate the editor). */
 internal interface TerminalBackend : TerminalTextWriter, Disposable {
+    val status: TerminalStatus
     val component: JComponent
     val preferredFocusableComponent: JComponent?
     fun launch(command: String)
@@ -25,16 +26,24 @@ internal interface TerminalBackend : TerminalTextWriter, Disposable {
 
         fun create(
             project: Project, directory: String, title: String,
-            experimental: Boolean = java.lang.Boolean.getBoolean("opencode.experimental.reworked"),
+            loader: ClassLoader = TerminalBackend::class.java.classLoader,
             createWidget: () -> TerminalWidget = {
                 TerminalToolWindowManager.getInstance(project).createShellWidget(directory, title, true, true)
             }
         ): TerminalBackend {
-            val backend = (if (experimental) ReworkedTerminal.tryCreate(project, directory, title) else null)
-                ?: classic(createWidget())
+            val configured = TerminalPreference.current(loader)
+            fun openClassic(reason: TerminalFallback? = null) =
+                classic(createWidget(), TerminalStatus(configured, TerminalEngineChoice.CLASSIC, reason))
+
+            val backend = when (configured) {
+                TerminalEngineChoice.CLASSIC -> openClassic()
+                TerminalEngineChoice.UNAVAILABLE -> openClassic(TerminalFallback.PREFERENCE_UNAVAILABLE)
+                TerminalEngineChoice.REWORKED -> ReworkedTerminal.create(project, directory, title, loader, ::openClassic)
+            }
+            backend.status.fallback?.let { logger.info("Using Classic terminal: $it") }
             try {
                 if (!backend.installLinks(project, directory)) {
-                    logger.info("Experimental Reworked terminal: OpenCode file links are unavailable")
+                    logger.info("Reworked terminal: OpenCode file links are unavailable")
                 }
                 return backend
             } catch (error: Throwable) {
@@ -43,8 +52,8 @@ internal interface TerminalBackend : TerminalTextWriter, Disposable {
             }
         }
 
-        private fun classic(widget: TerminalWidget): TerminalBackend = try {
-            ClassicTerminal(ShellTerminalWidget.toShellJediTermWidgetOrThrow(widget))
+        private fun classic(widget: TerminalWidget, status: TerminalStatus): TerminalBackend = try {
+            ClassicTerminal(ShellTerminalWidget.toShellJediTermWidgetOrThrow(widget), status)
         } catch (error: Throwable) {
             Disposer.dispose(widget)
             throw error
@@ -52,7 +61,10 @@ internal interface TerminalBackend : TerminalTextWriter, Disposable {
     }
 }
 
-private class ClassicTerminal(private val widget: ShellTerminalWidget) : TerminalBackend {
+private class ClassicTerminal(
+    private val widget: ShellTerminalWidget,
+    override val status: TerminalStatus
+) : TerminalBackend {
     override val component get() = widget.component
     override val preferredFocusableComponent get() = widget.preferredFocusableComponent
     override fun launch(command: String) = widget.executeCommand(command)
