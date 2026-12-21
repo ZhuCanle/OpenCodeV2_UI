@@ -113,7 +113,10 @@ open class SessionManager(private val project: Project) : Disposable {
     // another session starts before the old diff arrives. Guarded by scopeLock.
     private val deletedThroughTurn = LinkedHashMap<String, Int>()
     private var evictedThroughTurn = 0
-    private var cacheEpoch = 0L
+
+    // Guarded by scopeLock. Each concurrent read has its own identity, even for the same path.
+    private class CacheRead(val path: String)
+    private val activeCacheReads = mutableSetOf<CacheRead>()
 
     private fun evidenceKey(path: String) = if (PathUtil.isWindows()) path.lowercase() else path
 
@@ -143,7 +146,7 @@ open class SessionManager(private val project: Project) : Disposable {
             pendingDiffs.remove(path)
         }
         if (publishedOnly) return
-        cacheEpoch++
+        activeCacheReads.removeIf { affected(it.path) }
         if (scan) lastKnownFileStates.invalidateMatching(::affected)
         else lastKnownFileStates.update(path, FileState.Unknown)
         fun invalidate(paths: MutableSet<String>) {
@@ -312,7 +315,7 @@ open class SessionManager(private val project: Project) : Disposable {
         path.startsWith("target/") || path.startsWith("build/") || path.startsWith(".gradle/") ||
             "/target/" in path || "/build/" in path || "/.gradle/" in path
 
-    private fun readSnapshot(path: String): FileState {
+    internal open fun readSnapshot(path: String): FileState {
         val absolute = absolutePathOf(path) ?: return FileState.Unknown
         val relative = PathUtil.relativizeToProject(currentBasePath(), absolute)
         if (generated(relative)) return FileState.Unknown
@@ -841,11 +844,17 @@ open class SessionManager(private val project: Project) : Disposable {
             }
             val absolute = absolutePathOf(rawPath) ?: return@forEach
             val path = PathUtil.relativizeToProject(currentBasePath(), absolute)
-            val epoch = synchronized(scopeLock) { cacheEpoch }
-            val state = readSnapshot(absolute)
+            val read = CacheRead(path)
+            synchronized(scopeLock) { activeCacheReads.add(read) }
+            val state = try {
+                readSnapshot(absolute)
+            } catch (failure: Throwable) {
+                synchronized(scopeLock) { activeCacheReads.remove(read) }
+                throw failure
+            }
             synchronized(scopeLock) {
+                if (!activeCacheReads.remove(read)) return@forEach
                 if (!isCurrentScope(version) || generation != turnVersion.get()) return
-                if (epoch != cacheEpoch) return@forEach
                 if (snapshot != null && (!isCurrentTurn(snapshot) || snapshot.turnNumber <= expiredThrough ||
                         (fileClaims[path] ?: 0) > snapshot.turnNumber)) return@forEach
                 lastKnownFileStates.update(path, state)

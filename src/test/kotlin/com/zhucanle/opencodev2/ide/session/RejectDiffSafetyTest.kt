@@ -488,6 +488,50 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         assertFalse(vf.isValid)
     }
 
+    private fun deleteDuringGapRead(victim: (VirtualFile) -> VirtualFile): TurnSnapshot {
+        val file = createFile("src2/file.txt", "A")
+        val removed = victim(file)
+        Disposer.dispose(manager)
+        var armed = false
+        manager = object : SessionManager(project) {
+            override fun readSnapshot(path: String): FileState {
+                val state = super.readSnapshot(path)
+                if (armed && path == file.path) {
+                    armed = false
+                    runWriteAction { removed.delete(this) }
+                }
+                return state
+            }
+        }.apply { activeBasePath = directory.path }
+        val name = "src2/file.txt"
+        manager.updateKnownState(listOf(name))
+        assertTrue(name in manager.getKnownFilePaths())
+        runWriteAction { VfsUtil.saveText(file, "B") }
+        armed = true
+        assertTrue(manager.onTurnStart("next"))
+        assertFalse(armed)
+        if (file.isValid) {
+            runWriteAction { VfsUtil.saveText(file, "C") }
+            manager.onFileEdited("next", name)
+        }
+        return checkNotNull(manager.onTurnEnd("next")).copy(baselineLabel = null)
+    }
+
+    fun testGapReadSurvivesUnrelatedDirectoryDeletion() {
+        val snapshot = deleteDuringGapRead { createFile("src/other.txt", "other").parent }
+        val entry = manager.getProcessedDiffs(emptyList(), snapshot).single()
+        assertTrue(reject(entry))
+        assertEquals("B", File(directory, "src2/file.txt").readText())
+    }
+
+    fun testGapReadCannotReviveDeletedFile() {
+        assertNull(deleteDuringGapRead { it }.knownFileStates["src2/file.txt"])
+    }
+
+    fun testGapReadCannotReviveDeletedSubtree() {
+        assertNull(deleteDuringGapRead { it.parent }.knownFileStates["src2/file.txt"])
+    }
+
     fun testRepeatedWritesDoNotHideNewTurnOrGitInvalidation() {
         val file = createFile("build.txt", "modified")
         val marker = createFile(".git/ORIG_HEAD", "revision")
