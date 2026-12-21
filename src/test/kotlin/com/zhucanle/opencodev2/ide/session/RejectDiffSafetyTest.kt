@@ -718,8 +718,10 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
 
     private fun accept(entry: DiffEntry): Boolean = awaitResult { manager.acceptDiff(entry, it) }
 
-    private fun awaitResult(start: ((Boolean) -> Unit) -> Unit): Boolean {
-        var accepted: Boolean? = null
+    private fun stage(entry: DiffEntry): StageResult = awaitResult { manager.acceptWithResult(entry, it) }
+
+    private fun <T : Any> awaitResult(start: ((T) -> Unit) -> Unit): T {
+        var accepted: T? = null
         start {
             ApplicationManager.getApplication().assertIsDispatchThread()
             accepted = it
@@ -732,12 +734,88 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         return checkNotNull(accepted)
     }
 
+    fun testEditDuringIndexScan() {
+        if (File.separatorChar == '\\') return
+        git("init")
+        val file = File(directory, "scan.txt").apply { writeText("original") }
+        git("add", file.name)
+        file.writeText("AI edit")
+        val entry = pending(file.name, "modified")
+        val hook = File(directory, "monitor")
+        hook.writeText("#!/bin/sh\nprintf 'my edit' > scan.txt\nprintf 'token\\0/\\0'\n")
+        assertTrue(hook.setExecutable(true))
+        git("config", "core.fsmonitor", hook.path)
+        val result = stage(entry)
+        git("config", "--unset", "core.fsmonitor")
+        assertEquals("my edit", file.readText())
+        assertEquals(StageResult.CHANGED, result)
+        assertEquals("original", git("show", ":scan.txt"))
+        assertSame(entry, manager.getDiffForFile(file.name))
+    }
+
+    fun testUnsavedDocumentBlocksStaging() {
+        git("init")
+        val file = createFile("unsaved.txt", "AI edit")
+        val entry = pending(file.name, "modified")
+        val document = checkNotNull(FileDocumentManager.getInstance().getDocument(file))
+        runWriteAction { document.setText("unsaved edit") }
+        assertEquals(StageResult.UNSAVED, stage(entry))
+        assertEquals("unsaved edit", document.text)
+        assertEquals("AI edit", File(file.path).readText())
+        assertEquals("", git("ls-files"))
+        assertSame(entry, manager.getDiffForFile(file.name))
+    }
+
+    fun testMissingRepositoryAndUnsafeReplacement() {
+        val file = createFile("unsafe.txt", "AI edit")
+        val entry = pending(file.name, "modified")
+        assertEquals(StageResult.NO_REPOSITORY, stage(entry))
+        val disk = File(file.path)
+        assertTrue(disk.delete())
+        assertTrue(disk.mkdir())
+        assertEquals(StageResult.UNSAFE, stage(entry))
+        assertSame(entry, manager.getDiffForFile(file.name))
+    }
+
+    fun testIgnoredPathKeepsReview() {
+        git("init")
+        createFile(".gitignore", "ignored.txt\n")
+        val entry = pending(createFile("ignored.txt", "AI edit").name, "modified")
+        assertEquals(StageResult.IGNORED, stage(entry))
+        assertSame(entry, manager.getDiffForFile(entry.file))
+        assertEquals("", git("ls-files"))
+    }
+
+    fun testNoisyFailedFilterDoesNotBlockOrExposeOutput() {
+        if (File.separatorChar == '\\') return
+        git("init")
+        git("config", "filter.noisy.clean", "head -c 1048576 /dev/zero >&2; exit 1")
+        git("config", "filter.noisy.required", "true")
+        createFile(".gitattributes", "noisy.txt filter=noisy\n")
+        val entry = pending(createFile("noisy.txt", "AI edit").name, "modified")
+        assertEquals(StageResult.UNKNOWN, stage(entry))
+        assertSame(entry, manager.getDiffForFile(entry.file))
+        assertEquals("", git("ls-files"))
+    }
+
     fun testAcceptStagesOnlyLiteralDashA() {
         git("init")
         createFile("-A", "AI edit")
         createFile("unrelated", "user edit")
         assertTrue(accept(pending("-A", "modified")))
         assertEquals("-A", git("diff", "--cached", "--name-only"))
+    }
+
+    fun testSingleUnmergedIndexStageIsNotResolvedByAccept() {
+        git("init")
+        val file = createFile("conflict.txt", "AI edit")
+        val hash = git("hash-object", "-w", file.name)
+        val update = ProcessBuilder("git", "update-index", "--index-info").directory(directory).start()
+        update.outputStream.bufferedWriter().use { it.write("100644 $hash 2\t${file.name}\n") }
+        assertEquals(0, update.waitFor())
+        val entry = pending(file.name, "modified")
+        assertEquals(StageResult.INDEX_CONFLICT, stage(entry))
+        assertEquals("100644 $hash 2\t${file.name}", git("ls-files", "-u"))
     }
 
     fun testAcceptRefusesReplacingIndexedDirectoryWithFile() {
@@ -749,7 +827,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         assertTrue(child.parentFile.deleteRecursively())
         createFile("foo", "AI edit")
         val entry = pending("foo", "modified")
-        assertFalse(accept(entry))
+        assertEquals(StageResult.INDEX_CONFLICT, stage(entry))
         assertSame(entry, manager.getDiffForFile("foo"))
         assertEquals("foo/a.txt", git("ls-files"))
     }
@@ -818,11 +896,11 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         assertTrue(file.delete())
         val entry = pending(file.name, "deleted")
         assertTrue(File(directory, ".git/index.lock").createNewFile())
-        assertFalse(accept(entry))
+        assertEquals(StageResult.LOCKED, stage(entry))
         assertSame(entry, manager.getDiffForFile(file.name))
         assertEquals(file.name, git("ls-files"))
         assertTrue(File(directory, ".git/index.lock").delete())
-        assertTrue(accept(entry))
+        assertEquals(StageResult.SUCCESS, stage(entry))
         assertEquals("", git("ls-files"))
         assertNull(manager.getDiffForFile(file.name))
     }
@@ -843,7 +921,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         createFile("slow.txt", "AI edit")
         val entry = pending("slow.txt", "modified")
         try {
-            assertFalse(accept(entry))
+            assertEquals(StageResult.TIMEOUT, stage(entry))
             assertSame(entry, manager.getDiffForFile(entry.file))
         } finally {
             val pid = File(directory, "filter.pid").readText().trim().toLong()
@@ -893,7 +971,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         val old = manager.getProcessedDiffs(listOf(diff), snapshot).single()
         File(file.path).writeText("second turn")
         val latest = if (replaceSnapshot) manager.getProcessedDiffs(listOf(diff), snapshot).single() else old
-        assertFalse(accept(old))
+        assertEquals(if (replaceSnapshot) StageResult.EXPIRED else StageResult.CHANGED, stage(old))
         assertSame(latest, manager.getDiffForFile("changed.txt"))
         assertEquals("", git("diff", "--cached", "--name-only"))
     }

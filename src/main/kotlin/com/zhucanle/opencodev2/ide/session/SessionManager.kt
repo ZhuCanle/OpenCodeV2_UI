@@ -804,51 +804,72 @@ open class SessionManager(private val project: Project) : Disposable {
      * Accept a diff: stage the file via Git.
      */
     fun acceptDiff(entry: DiffEntry, onComplete: ((Boolean) -> Unit)? = null) {
-        val path = entry.file
+        acceptWithResult(entry) { onComplete?.invoke(it == StageResult.SUCCESS) }
+    }
+
+    internal fun acceptWithResult(entry: DiffEntry, complete: (StageResult) -> Unit) {
+        val app = ApplicationManager.getApplication()
         val (basePath, version) = synchronized(scopeLock) {
-            if (!entry.canApply || !isCurrentScope(entry.scopeVersion) || pendingDiffs[path] !== entry) {
-                onComplete?.let { cb -> ApplicationManager.getApplication().invokeLater { cb(false) } }
+            val pending = isPending(entry)
+            if (!pending || !entry.canApply) {
+                val result = if (pending) StageResult.UNSAFE else StageResult.EXPIRED
+                app.invokeLater { complete(result) }
                 return
             }
             currentBasePath() to scopeVersion.get()
         }
-        logger.info("[SessionManager] Accept: $path")
 
+        fun current() = !project.isDisposed && isCurrentScope(version) && isPending(entry)
         AppExecutorUtil.getAppExecutorService().submit {
-            if (!isCurrentScope(version) || pendingDiffs[path] !== entry) {
-                onComplete?.let { cb -> ApplicationManager.getApplication().invokeLater { cb(false) } }
-                return@submit
+            val result = try {
+                if (current()) stageChecked(entry, basePath, ::current) else StageResult.EXPIRED
+            } catch (_: Exception) {
+                StageResult.UNKNOWN
             }
-            var success = false
-            try {
-                val absolutePath = PathUtil.resolveLiteralPath(basePath, path)
-                val target = absolutePath?.let { PathUtil.checkedPath(workspaceRoots(), it) }
-                val file = target?.toFile()
-                val root = generateSequence(file?.parentFile) { it.parentFile }.firstOrNull { File(it, ".git").exists() }
-                if (file != null && root != null) {
-                    // Check the snapshot after the potentially slow index scan, immediately before add.
-                    val staging = GitStageService {
-                        val expected = if (entry.diff.deleted) FileState.Absent else FileState.Text(entry.resolvedAfter)
-                        val matches = FileSnapshotStore.read(file) == expected
-                        matches && !project.isDisposed && isCurrentScope(version) && pendingDiffs[path] === entry &&
-                            PathUtil.checkedPath(workspaceRoots(), absolutePath) == target
-                    }
-                    success = staging.stage(root, file.relativeTo(root).invariantSeparatorsPath)
+            val outcome = synchronized(scopeLock) {
+                if (!current()) StageResult.EXPIRED else {
+                    if (result == StageResult.SUCCESS) pendingDiffs.remove(entry.file, entry)
+                    result
                 }
-                if (!success) logger.warn("[SessionManager] Could not stage: $path")
-            } catch (e: Exception) {
-                logger.warn("[SessionManager] Accept failed: $path", e)
             }
-
-            synchronized(scopeLock) {
-                success = success && isCurrentScope(version) && pendingDiffs[path] === entry &&
-                    pendingDiffs.remove(path, entry)
-            }
-
-            onComplete?.let { cb ->
-                ApplicationManager.getApplication().invokeLater { cb(success && isCurrentScope(version)) }
+            app.invokeLater {
+                val valid = !project.isDisposed && isCurrentScope(version) &&
+                    (outcome == StageResult.SUCCESS || isPending(entry))
+                complete(if (valid) outcome else StageResult.EXPIRED)
             }
         }
+    }
+
+    private fun stageChecked(entry: DiffEntry, base: String?, current: () -> Boolean): StageResult {
+        val absolute = PathUtil.resolveLiteralPath(base, entry.file) ?: return StageResult.UNSAFE
+        val target = PathUtil.checkedPath(workspaceRoots(), absolute) ?: return StageResult.UNSAFE
+        val file = target.toFile()
+        val root = generateSequence(file.parentFile) { it.parentFile }.firstOrNull { File(it, ".git").exists() }
+            ?: return StageResult.NO_REPOSITORY
+        val expected = if (entry.diff.deleted) FileState.Absent else FileState.Text(entry.resolvedAfter)
+        val staging = GitStageService {
+            if (!current()) return@GitStageService StageResult.EXPIRED
+            if (PathUtil.checkedPath(workspaceRoots(), absolute) != target) return@GitStageService StageResult.UNSAFE
+            val actual = FileSnapshotStore.read(file)
+            if (actual == FileState.Unknown || PathUtil.checkedPath(workspaceRoots(), absolute) != target) {
+                return@GitStageService StageResult.UNSAFE
+            }
+            val documents = FileDocumentManager.getInstance()
+            val unsaved = runReadAction {
+                val fs = LocalFileSystem.getInstance()
+                listOf(absolute, file.invariantSeparatorsPath).any { path ->
+                    fs.findFileByPathIfCached(path)?.let(documents::getCachedDocument)
+                        ?.let(documents::isDocumentUnsaved) == true
+                }
+            }
+            when {
+                !current() -> StageResult.EXPIRED
+                unsaved -> StageResult.UNSAVED
+                actual != expected -> StageResult.CHANGED
+                else -> StageResult.SUCCESS
+            }
+        }
+        return staging.stage(root, file.relativeTo(root).invariantSeparatorsPath)
     }
 
     /**
