@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "ai.opencode"
-version = "1.3.14"
+version = "1.4.0-SNAPSHOT"
 
 repositories {
     mavenCentral()
@@ -54,6 +54,14 @@ intellijPlatform {
         }
 
         changeNotes = """
+            <h2>1.4.0-SNAPSHOT</h2>
+            <ul>
+                <li>Protect user edits during diff review, file restoration, and Git staging.</li>
+                <li>Improve Windows shell support, remote path mapping, and connection recovery.</li>
+                <li>Improve split editor handling and follow the IDE terminal preference with Classic fallback.</li>
+                <li>Refresh changed diffs before staging and explain Git failures.</li>
+                <li>Reduce redundant file events and logging. Inspect project metrics in Tools → OpenCode Diagnostics.</li>
+            </ul>
             <h2>1.3.14</h2>
             <ul>
                 <li>Fix: prevent unbounded snapshot reads from exhausting IDE memory and interrupting automatic diff review at turn end.</li>

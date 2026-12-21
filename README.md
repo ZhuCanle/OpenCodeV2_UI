@@ -147,8 +147,14 @@ When OpenCode edits files, the plugin opens a native IDE diff viewer.
   It skips files edited by the user during that turn and does not reopen an identical pending diff.
 - **Progress**: The title shows the file's position in the review batch (e.g., `[1/5]`).
 - **Accept**: Stages the saved change with `git add` if the working tree still matches the review snapshot.
+  If the file changed, choose **View File** to inspect it or **Refresh Diff** to compare the
+  latest saved file with the original baseline. Closing the prompt leaves the review pending.
+  Neither choice saves or stages anything. Save unsaved edits yourself before refreshing.
+  Check all subsequent edits, then click **Accept** again to stage the entire file.
+  If the file matches the original again, the review closes without staging.
 - **Reject**: Restores the original content when it is available, or removes a confirmed new file.
   The action can be refused if the file or editor content changed after the review snapshot.
+  Reject is disabled on refreshed reviews to protect later edits.
 - After a successful Accept or Reject, the viewer advances to the next pending file in the batch, if any.
 - **Reopen**: choose **Tools → Review Pending OpenCode Changes** after closing the diff. Pending
   reviews are held in memory; changing the endpoint or workspace can clear them.
@@ -160,6 +166,16 @@ is redirected, or the snapshot is stale, inspect the working tree before retryin
 briefly lock the document for editing and requires atomic replacement for an existing file.
 
 ![Diff Viewer](images/5.png)
+
+#### Project diagnostics
+
+Open **Tools → OpenCode Diagnostics** or search for the action by name. Use **Refresh** to
+sample versions, connection and event stream status, retries, terminal preference and actual
+engine, file events, snapshot memory, pending reviews, review outcomes and the latest failure.
+**Copy Diagnostics** copies the displayed report. Missing values appear as unavailable.
+Opening the dialog starts no connection. Metrics stay in project memory and are never uploaded.
+The report excludes paths, URLs, identifiers, credentials, file contents and raw errors.
+See the [snapshot notes](docs/1.4.0-snapshot-follow-up.md) for measurements and limitations.
 
 ### 5. Task Notifications
 
