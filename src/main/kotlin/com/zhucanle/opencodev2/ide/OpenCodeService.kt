@@ -348,7 +348,7 @@ class OpenCodeService internal constructor(
      */
     private fun ownsSession(sessionId: String): Boolean {
         if (!sessionOwnershipKnown || ownedSessions.contains(sessionId)) return true
-        logger.info("[OpenCode] Ignoring session: it belongs to another project")
+        if (logger.isDebugEnabled) logger.debug("[OpenCode] Ignoring session from another project")
         return false
     }
 
@@ -375,7 +375,7 @@ class OpenCodeService internal constructor(
                 }
             }
             if (ioFiles.isNotEmpty()) {
-                logger.info("[OpenCode] Forcing VFS refresh for ${ioFiles.size} paths")
+                if (logger.isDebugEnabled) logger.debug("[OpenCode] Forcing VFS refresh for ${ioFiles.size} paths")
                 com.intellij.openapi.vfs.LocalFileSystem.getInstance().refreshIoFiles(ioFiles, false, false, null)
             }
         } catch (e: Exception) {
@@ -791,12 +791,12 @@ class OpenCodeService internal constructor(
      */
     private fun detectOpenCodeBinary(): String? {
         findInstalledBinary()?.let { path ->
-            logger.info("[OpenCode] Detected CLI at: $path")
+            if (logger.isDebugEnabled) logger.debug("[OpenCode] Detected CLI at: $path")
             return path
         }
         // Fallback: look the CLI up in PATH (may fail in sandboxed environments like Snap)
         resolveCliFromPath()?.let { path ->
-            logger.info("[OpenCode] CLI detected in PATH: $path")
+            if (logger.isDebugEnabled) logger.debug("[OpenCode] CLI detected in PATH: $path")
             return path
         }
         return null

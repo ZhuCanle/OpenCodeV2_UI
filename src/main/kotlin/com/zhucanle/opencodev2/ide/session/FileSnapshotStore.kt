@@ -14,6 +14,8 @@ internal sealed interface FileState {
     data class Text(val content: String) : FileState
 }
 
+internal data class CacheStats(val count: Int, val estimatedBytes: Long, val limitBytes: Long)
+
 /** A project-local fallback. Published turn snapshots retain their own immutable view. */
 internal class FileSnapshotStore {
     private val contents = LinkedHashMap<String, String>()
@@ -38,6 +40,9 @@ internal class FileSnapshotStore {
 
     @Synchronized
     fun snapshot(): Map<String, String> = contents.toMap()
+
+    @Synchronized
+    fun stats() = CacheStats(contents.size, weight, MAX_CACHE_WEIGHT.toLong())
 
     @Synchronized
     fun clear() {

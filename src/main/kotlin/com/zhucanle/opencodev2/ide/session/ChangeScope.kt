@@ -58,6 +58,11 @@ internal class ChangeScope(
         val path = PathUtil.toSystemIndependentPath(absolutePath)
         // VFS events are application-wide, including metadata from unrelated repositories.
         if (roots().none { PathUtil.isUnderVfsRoot(it, path) }) return Verdict.IGNORE_OUTSIDE
+        return classifyOwnedVfsPath(path)
+    }
+
+    /** Caller has checked the normalized VFS path against the current workspace roots. */
+    fun classifyOwnedVfsPath(path: String): Verdict {
         val gitRelative = gitMetadataRelativePath(path)
         if (gitRelative != null) {
             noteGitMetadata(gitRelative)
@@ -116,7 +121,7 @@ internal class ChangeScope(
             else -> return
         }
         gitOperationUntil = now() + GIT_OPERATION_WINDOW_MS
-        logger.info("[Git] Operation detected ($marker); working-tree changes are ignored for ${GIT_OPERATION_WINDOW_MS}ms")
+        if (logger.isDebugEnabled) logger.debug("[Git] Operation detected ($marker)")
     }
 
     companion object {

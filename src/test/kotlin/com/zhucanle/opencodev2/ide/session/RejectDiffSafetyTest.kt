@@ -16,6 +16,7 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.VirtualFileEvent
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.zhucanle.opencodev2.ide.OpenCodeService
@@ -483,6 +484,63 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         assertTrue(entry.isNewFile)
         assertTrue(reject(entry))
         assertFalse(vf.isValid)
+    }
+
+    fun testRepeatedWritesDoNotHideNewTurnOrGitInvalidation() {
+        val file = createFile("build.txt", "modified")
+        val marker = createFile(".git/ORIG_HEAD", "revision")
+        manager.clear()
+        val event = VirtualFileEvent(this, file, file.parent, 1L, 2L)
+        val start = manager.vfsStats()
+        repeat(100) { manager.vfsListener.contentsChanged(event) }
+        manager.onTurnStart("first")
+        repeat(100) { manager.vfsListener.contentsChanged(event) }
+        val first = checkNotNull(manager.onTurnEnd("first"))
+        assertEquals("modified", first.knownFileStates[file.name])
+        assertEquals(setOf(file.name), first.vfsChangedFiles)
+        val end = manager.vfsStats()
+        assertEquals(200L, end.received - start.received)
+        assertEquals(2L, end.effective - start.effective)
+        val entry = pending(file.name, "modified")
+        manager.vfsListener.contentsChanged(event)
+        assertSame(entry, manager.getDiffForFile(file.name))
+        manager.vfsListener.contentsChanged(VirtualFileEvent(this, marker, marker.parent, 1L, 2L))
+        manager.vfsListener.contentsChanged(event)
+        assertNull(manager.getDiffForFile(file.name))
+        assertEquals(0, manager.cacheStats().count)
+    }
+
+    fun testBurstRetainsDeletionVeto() {
+        val generated = createFile("module/build/generated.txt", "output")
+        val parent = checkNotNull(LocalFileSystem.getInstance().refreshAndFindFileByIoFile(directory))
+        assertEquals("module", parent.children.single().name)
+        val event = VirtualFileEvent(this, generated, generated.parent, 1L, 2L)
+        manager.onTurnStart("s")
+        val start = manager.vfsStats()
+        val original = createFile("created.txt", "same")
+        val name = original.name
+        manager.onFileEdited("s", name)
+        repeat(2000) { manager.vfsListener.contentsChanged(event) }
+        val snapshot = checkNotNull(manager.onTurnEnd("s")).copy(baselineLabel = null)
+        assertTrue(name in snapshot.aiCreatedFiles)
+        assertTrue(name in manager.getKnownFilePaths())
+        val cached = manager.cacheStats()
+        assertEquals(1, cached.count)
+        assertTrue(cached.estimatedBytes in 1..cached.limitBytes)
+        runWriteAction { original.delete(this) }
+        repeat(2000) { manager.vfsListener.contentsChanged(event) }
+        val replacement = createFile(name, "same")
+        val end = manager.vfsStats()
+        assertEquals(4004L, end.received - start.received)
+        assertEquals(4001L, end.filtered - start.filtered)
+        assertEquals(3L, end.effective - start.effective)
+        assertEquals(0L, manager.cacheStats().estimatedBytes)
+        assertFalse(name in manager.getKnownFilePaths())
+        val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot).single()
+        val canDeleteReplacement = reject(entry)
+        assertFalse(canDeleteReplacement)
+        assertEquals("same", VfsUtil.loadText(replacement))
+        assertEquals(setOf(name), snapshot.vfsChangedFiles)
     }
 
     fun testLateDeletionRevokesFrozenCreation() = checkRecreatedAfterTurn(false)

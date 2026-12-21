@@ -101,6 +101,9 @@ open class SessionManager(private val project: Project) : Disposable {
      */
     private val gapChangedFiles = ConcurrentHashMap.newKeySet<String>()
 
+    // Guarded by scopeLock. Invalidate when a new recipient can need the same notification.
+    private var lastRecordedPath: String? = null
+
     // A deletion invalidates creation evidence for every turn already started, even when
     // another session starts before the old diff arrives. Guarded by scopeLock.
     private val deletedThroughTurn = LinkedHashMap<String, Int>()
@@ -126,6 +129,10 @@ open class SessionManager(private val project: Project) : Disposable {
     }
 
     private val lastKnownFileStates = FileSnapshotStore()
+    private val vfsCounters = VfsCounters()
+
+    internal fun vfsStats(): VfsStats = vfsCounters.snapshot()
+    internal fun cacheStats(): CacheStats = lastKnownFileStates.stats()
 
     // ==================== Pending Diffs ====================
     
@@ -260,36 +267,14 @@ open class SessionManager(private val project: Project) : Disposable {
     internal fun isOwnedChange(filePath: String): Boolean =
         absolutePathOf(filePath)?.let { changeScope.isOwned(it) } ?: false
 
-    /**
-     * Gate for every VFS callback: drops events from other projects, git metadata and working-tree
-     * files rewritten by a git operation (merge, pull, rebase, stash).
-     */
-    private fun acceptsChange(file: VirtualFile?): Boolean {
-        if (file == null || !file.isValid) return false
-        return when (val verdict = changeScope.classify(file.path)) {
-            ChangeScope.Verdict.TRACK -> true
-            ChangeScope.Verdict.IGNORE_GIT_OPERATION -> {
-                val relativePath = PathUtil.relativizeToProject(currentBasePath(), file.path)
-                // A pending diff captured before the operation no longer matches the file on disk.
-                pendingDiffs.remove(relativePath)
-                lastKnownFileStates.update(relativePath, FileState.Unknown)
-                logger.info("[Git] Ignoring change caused by a git operation: $relativePath")
-                false
-            }
-            ChangeScope.Verdict.IGNORE_OUTSIDE -> {
-                logger.debug("[Scope] Ignoring change outside the project: ${file.path}")
-                false
-            }
-            ChangeScope.Verdict.IGNORE_METADATA -> false
-        }
-    }
+    private fun generated(path: String): Boolean =
+        path.startsWith("target/") || path.startsWith("build/") || path.startsWith(".gradle/") ||
+            "/target/" in path || "/build/" in path || "/.gradle/" in path
 
     private fun readSnapshot(path: String): FileState {
         val absolute = absolutePathOf(path) ?: return FileState.Unknown
         val relative = PathUtil.relativizeToProject(currentBasePath(), absolute)
-        if (relative.split('/').dropLast(1).any { it == "target" || it == "build" || it == ".gradle" }) {
-            return FileState.Unknown
-        }
+        if (generated(relative)) return FileState.Unknown
         return FileSnapshotStore.read(File(absolute))
     }
 
@@ -300,100 +285,102 @@ open class SessionManager(private val project: Project) : Disposable {
             if (latestExecution.isEmpty() ||
                 ApplicationManager.getApplication().hasWriteAction(ExternalChangeAction::class.java)) return
             val file = FileDocumentManager.getInstance().getFile(event.document) ?: return
-            if (!acceptsChange(file)) return
-            val path = PathUtil.relativizeToProject(currentBasePath(), file.path)
-            synchronized(scopeLock) {
-                // Late steps may claim any path. Only a VFS reload, not an unnamed edit, is exempt.
-                latestExecution.values.forEach { execution ->
-                    execution.userEdits.add(path)
-                    val published = execution.published.remove(path)
-                    if (published != null && pendingDiffs[path] === published) pendingDiffs.remove(path)
+            applyChange(file, Change.USER_EDIT)
+        }
+    }
+
+    private enum class Change { BEFORE, WRITE, CREATE, DELETE, USER_EDIT }
+
+    @VisibleForTesting
+    internal val vfsListener: VirtualFileListener = object : VirtualFileListener {
+        override fun fileCreated(event: VirtualFileEvent) = record(event, Change.CREATE)
+        override fun beforeFileDeletion(event: VirtualFileEvent) = record(event, Change.BEFORE)
+        override fun beforeContentsChange(event: VirtualFileEvent) = record(event, Change.BEFORE)
+        override fun fileDeleted(event: VirtualFileEvent) = record(event, Change.DELETE)
+        override fun contentsChanged(event: VirtualFileEvent) = record(event, Change.WRITE)
+        override fun fileMoved(event: VirtualFileMoveEvent) = record(event, Change.WRITE)
+
+        private fun record(event: VirtualFileEvent, change: Change) {
+            vfsCounters.record(applyChange(event.file, change, change == Change.CREATE && event.isFromRefresh))
+        }
+    }
+
+    /** Only lexical VFS checks here. Never resolve aliases, read text or acquire a read action under scopeLock. */
+    private fun applyChange(file: VirtualFile, change: Change, refreshed: Boolean = false): Boolean {
+        val generation = turnVersion.get()
+        if (change != Change.DELETE && !file.isValid) return false
+        val absolute = PathUtil.toSystemIndependentPath(file.path)
+        val gitMetadata = "/.git/" in absolute
+        if (!gitMetadata && change != Change.DELETE && file.isDirectory) return false
+        val base = currentBasePath()
+        val path = PathUtil.relativizeToProject(base, absolute)
+        // These trees cannot produce snapshots. Keep Git markers, deletion vetoes and user edits independent.
+        if (change != Change.DELETE && change != Change.USER_EDIT && generated(path) &&
+            !gitMetadata && !pendingDiffs.containsKey(path)) return false
+        if ((base == null || !PathUtil.isUnderVfsRoot(base, absolute)) &&
+            workspaceRoots().none { PathUtil.isUnderVfsRoot(it, absolute) }) return false
+
+        return synchronized(scopeLock) {
+            if (generation != turnVersion.get()) return false
+            val verdict = changeScope.classifyOwnedVfsPath(absolute)
+            if (verdict == ChangeScope.Verdict.IGNORE_METADATA) return false
+            if (change == Change.DELETE) revokeCreation(path)
+            if (verdict == ChangeScope.Verdict.IGNORE_GIT_OPERATION) {
+                pendingDiffs.remove(path)
+                lastKnownFileStates.update(path, FileState.Unknown)
+                if (change != Change.USER_EDIT) return true
+            } else if (change == Change.DELETE) {
+                lastKnownFileStates.update(path, FileState.Absent)
+            }
+            when (change) {
+                Change.USER_EDIT -> {
+                    // Late steps may claim any path, even during another session's execution.
+                    latestExecution.values.forEach { execution ->
+                        execution.userEdits.add(path)
+                        val published = execution.published.remove(path)
+                        if (published != null && pendingDiffs[path] === published) pendingDiffs.remove(path)
+                    }
+                    true
+                }
+                Change.BEFORE -> {
+                    var added = false
+                    turns.values.forEach {
+                        if (path !in it.aiCreatedFiles && it.existedBefore.add(path)) added = true
+                    }
+                    added
+                }
+                else -> {
+                    if (refreshed) noteCreation(path)
+                    recordChangedPath(path) || change != Change.WRITE
                 }
             }
         }
     }
 
-    private val vfsListener = object : VirtualFileListener {
-        override fun fileCreated(event: VirtualFileEvent) {
-            if (!acceptsChange(event.file)) return
-            val relPath = PathUtil.relativizeToProject(currentBasePath(), event.file.path)
-            synchronized(scopeLock) {
-                // A refresh may belong to an ended execution even while another session is busy.
-                // Never give ambiguous creation evidence to every active session.
-                val claimedBy = fileClaims[relPath]
-                val owner = if (claimedBy != null) {
-                    latestExecution.values.singleOrNull { relPath in it.claims }?.takeIf { it.number == claimedBy }
-                } else {
-                    latestExecution.values.singleOrNull()
-                }
-                if (event.isFromRefresh && owner != null && relPath !in owner.changed &&
-                    !creationRevoked(relPath, owner.number)) {
-                    owner.created.add(relPath)
-                    turns.values.firstOrNull { it.number == owner.number }?.aiCreatedFiles?.add(relPath)
-                }
-            }
-            onVfsChange(event.file)
-            logger.info("[Turn ${turnNumbers()}] VFS fileCreated: $relPath")
+    // A refresh may belong to an ended execution. Never grant ambiguous creation evidence.
+    private fun noteCreation(path: String) {
+        val claimedBy = fileClaims[path]
+        val owner = if (claimedBy != null) {
+            latestExecution.values.singleOrNull { path in it.claims }?.takeIf { it.number == claimedBy }
+        } else {
+            latestExecution.values.singleOrNull()
+        } ?: return
+        if (path !in owner.changed && !creationRevoked(path, owner.number)) {
+            owner.created.add(path)
+            turns.values.firstOrNull { it.number == owner.number }?.aiCreatedFiles?.add(path)
         }
-        
-        override fun beforeFileDeletion(event: VirtualFileEvent) {
-            noteExistingFile(event.file)
-        }
-        
-        override fun beforeContentsChange(event: VirtualFileEvent) {
-            noteExistingFile(event.file)
-        }
-        
-        override fun fileDeleted(event: VirtualFileEvent) {
-            // The VirtualFile is already invalid here, so classify its path directly.
-            val verdict = changeScope.classify(event.file.path)
-            if (verdict != ChangeScope.Verdict.TRACK && verdict != ChangeScope.Verdict.IGNORE_GIT_OPERATION) return
-            val path = PathUtil.relativizeToProject(currentBasePath(), event.file.path)
-            lastKnownFileStates.update(path, FileState.Absent)
-            revokeCreation(path)
-            if (verdict == ChangeScope.Verdict.TRACK) onVfsChange(event.file)
-        }
-
-        override fun contentsChanged(event: VirtualFileEvent) {
-            if (acceptsChange(event.file)) onVfsChange(event.file)
-        }
-
-        override fun fileMoved(event: VirtualFileMoveEvent) {
-            if (acceptsChange(event.file)) onVfsChange(event.file)
-        }
-        // fileCopied is rare for AI and caused compilation issues
     }
 
-    /** Log-friendly numbers of the active turns (`-` when idle). */
-    private fun turnNumbers(): String =
-        turns.values.map { it.number }.sorted().joinToString(",").ifEmpty { "-" }
-
-    private fun noteExistingFile(file: VirtualFile) {
-        if (!acceptsChange(file) || file.isDirectory) return
-        val path = PathUtil.relativizeToProject(currentBasePath(), file.path)
-        // VFS callbacks can run inside an EDT write action. Record only existence here;
-        // resolve text from the turn label or frozen cache on the diff worker.
-        turns.values.forEach { if (path !in it.aiCreatedFiles) it.existedBefore.add(path) }
-    }
-
-    private fun onVfsChange(file: VirtualFile?) {
-        if (file == null) return
-        val relativePath = PathUtil.relativizeToProject(currentBasePath(), file.path)
-        synchronized(scopeLock) {
-            latestExecution.values.forEach { it.changed.add(relativePath) }
-        }
-        if (turns.isEmpty()) {
-            // Gap: remember it so the next turn's baseline includes the change.
-            if (gapChangedFiles.add(relativePath)) {
-                logger.info("[Turn -] Detected VFS change outside a turn: $relativePath")
-            }
-            return
-        }
-        turns.values.forEach { turn ->
-            if (turn.vfsChangedFiles.add(relativePath)) {
-                logger.info("[Turn #${turn.number}] Detected VFS change: $relativePath")
-            }
-        }
+    // Only the set updates are idempotent. Git, user, creation and deletion evidence runs first.
+    private fun recordChangedPath(path: String): Boolean {
+        if (lastRecordedPath == path) return false
+        lastRecordedPath = path
+        if (latestExecution.isEmpty() && turns.isEmpty()) return gapChangedFiles.add(path)
+        var added = false
+        latestExecution.values.forEach { if (it.changed.add(path)) added = true }
+        if (turns.isEmpty()) return gapChangedFiles.add(path) || added
+        turns.values.forEach { if (it.vfsChangedFiles.add(path)) added = true }
+        return added
     }
 
     // ==================== Turn Lifecycle ====================
@@ -411,6 +398,7 @@ open class SessionManager(private val project: Project) : Disposable {
                 version != scopeVersion.get() || generation != turnVersion.get()) {
                 return false
             }
+            lastRecordedPath = null
             turnCounter.incrementAndGet().also { latestExecution[sessionId] = ReviewExecution(it) }
         }
 
@@ -423,6 +411,7 @@ open class SessionManager(private val project: Project) : Disposable {
             synchronized(scopeLock) {
                 if (!current() || generation != turnVersion.get()) return false
                 gapChangedFiles.removeAll(gap.toSet())
+                lastRecordedPath = null
             }
         }
         if (!current() || generation != turnVersion.get()) return false
@@ -432,6 +421,7 @@ open class SessionManager(private val project: Project) : Disposable {
         synchronized(scopeLock) {
             if (!current() || version != scopeVersion.get() || generation != turnVersion.get() ||
                 latestExecution[sessionId]?.number != number) return false
+            lastRecordedPath = null
             turns[sessionId] = state
         }
 
@@ -447,6 +437,7 @@ open class SessionManager(private val project: Project) : Disposable {
     open fun onTurnEnd(sessionId: String, current: () -> Boolean = { true }): TurnSnapshot? {
         val state = synchronized(scopeLock) {
             if (!current()) return null
+            lastRecordedPath = null
             turns.remove(sessionId)
         }
         if (state == null) {
@@ -492,12 +483,12 @@ open class SessionManager(private val project: Project) : Disposable {
     fun onFileEdited(sessionId: String, filePath: String, current: () -> Boolean = { true }) {
         val relativePath = reviewKey(filePath) ?: return
         if (!isOwnedChange(relativePath)) {
-            logger.info("[Scope] Ignoring server-reported edit outside the project: $filePath")
+            if (logger.isDebugEnabled) logger.debug("[Scope] Ignoring server-reported edit outside the project: $filePath")
             return
         }
         val state = turns[sessionId]
         if (state == null) {
-            logger.debug("[Session $sessionId] Server reported an edit outside a turn: $relativePath")
+            if (logger.isDebugEnabled) logger.debug("[Session $sessionId] Edit outside a turn: $relativePath")
             return
         }
         synchronized(scopeLock) {
@@ -506,7 +497,7 @@ open class SessionManager(private val project: Project) : Disposable {
             claim(relativePath, execution)
             state.serverEditedFiles.add(relativePath)
         }
-        logger.info("[Turn #${state.number}] Server reported edit: $relativePath")
+        if (logger.isDebugEnabled) logger.debug("[Turn #${state.number}] Server reported edit: $relativePath")
     }
 
     init {
@@ -722,9 +713,7 @@ open class SessionManager(private val project: Project) : Disposable {
                     pending.diff.newFile == entry.diff.newFile &&
                     pending.diff.deleted == entry.diff.deleted &&
                     pending.isNewFile == entry.isNewFile
-                if (duplicate) {
-                    logger.info("[DiffFilter] ${entry.file} -> SKIP: Identical pending review snapshot.")
-                } else {
+                if (!duplicate) {
                     pendingDiffs[entry.file] = entry
                     snapshot.sessionId?.let { latestExecution[it]?.published?.put(entry.file, entry) }
                 }
@@ -782,7 +771,7 @@ open class SessionManager(private val project: Project) : Disposable {
         if (!isCurrentScope(version) || generation != turnVersion.get()) return
         files.forEach { rawPath ->
             if (!isOwnedChange(rawPath)) {
-                logger.debug("[Scope] Ignoring known state outside the project: $rawPath")
+                if (logger.isDebugEnabled) logger.debug("[Scope] Ignoring known state outside the project: $rawPath")
                 return@forEach
             }
             val absolute = absolutePathOf(rawPath) ?: return@forEach
@@ -1216,6 +1205,7 @@ open class SessionManager(private val project: Project) : Disposable {
         expiredThrough = 0
         turns.clear()
         gapChangedFiles.clear()
+        lastRecordedPath = null
         deletedThroughTurn.clear()
         evictedThroughTurn = 0
         lastKnownFileStates.clear()
