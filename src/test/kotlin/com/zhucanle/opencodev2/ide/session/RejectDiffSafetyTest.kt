@@ -17,6 +17,7 @@ import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileEvent
+import com.intellij.testFramework.LightVirtualFile
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.zhucanle.opencodev2.ide.OpenCodeService
@@ -562,6 +563,54 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         val entry = manager.getProcessedDiffs(listOf(FileDiff(name, "", 1, 0, "added")), snapshot).single()
         assertFalse(reject(entry))
         assertEquals("user replacement", File(replacement.path).readText())
+    }
+
+    private fun deleteDuringPathLookup(file: VirtualFile, transition: () -> Unit) {
+        // Interleave after the listener samples its versions, before it acquires the publication lock.
+        var armed = false
+        val deleted = object : LightVirtualFile(file.name) {
+            override fun getPath(): String {
+                if (armed) {
+                    armed = false
+                    transition()
+                }
+                return file.path
+            }
+        }
+        val event = VirtualFileEvent(this, deleted, file.parent, 1L, 2L)
+        armed = true
+        manager.vfsListener.fileDeleted(event)
+        assertFalse(armed)
+    }
+
+    fun testDisconnectDuringDeletionRevokesPublishedCreation() {
+        val file = createFile("published.txt", "same")
+        val entry = pending(file.name, "added")
+        val other = pending(createFile("other.txt", "other").name, "added")
+        assertTrue(entry.isNewFile)
+        val disk = File(file.path)
+        assertTrue(disk.delete())
+        deleteDuringPathLookup(file) {
+            manager.abandonActiveTurns()
+            assertSame(entry, manager.getDiffForFile(file.name))
+        }
+        disk.writeText("same")
+        assertFalse(reject(entry))
+        assertEquals("same", disk.readText())
+        assertNull(manager.getDiffForFile(file.name))
+        assertSame(other, manager.getDiffForFile(other.file))
+    }
+
+    fun testDeletionCannotRevokeCreationPublishedAfterScopeReset() {
+        val file = createFile("published.txt", "same")
+        val old = pending(file.name, "added")
+        lateinit var current: DiffEntry
+        deleteDuringPathLookup(file) {
+            manager.clear()
+            current = pending(file.name, "added")
+        }
+        assertFalse(reject(old))
+        assertSame(current, manager.getDiffForFile(file.name))
     }
 
     fun testDeletionAfterPublicationInvalidatesIdenticalRecreation() {

@@ -113,9 +113,16 @@ open class SessionManager(private val project: Project) : Disposable {
         turn <= evictedThroughTurn || turn <= (deletedThroughTurn[path] ?: 0)
     }
 
+    // Guarded by scopeLock. Published reviews survive a disconnect, unlike execution evidence.
+    private fun revokePublishedCreation(path: String): Boolean {
+        if (pendingDiffs[path]?.isNewFile != true) return false
+        pendingDiffs.remove(path)
+        return true
+    }
+
     private fun revokeCreation(path: String) = synchronized(scopeLock) {
         latestExecution.values.forEach { it.created.remove(path) }
-        if (pendingDiffs[path]?.isNewFile == true) pendingDiffs.remove(path)
+        revokePublishedCreation(path)
         val turn = turnCounter.get()
         if (turn == 0) return@synchronized
         deletedThroughTurn.remove(path)
@@ -307,6 +314,7 @@ open class SessionManager(private val project: Project) : Disposable {
 
     /** Only lexical VFS checks here. Never resolve aliases, read text or acquire a read action under scopeLock. */
     private fun applyChange(file: VirtualFile, change: Change, refreshed: Boolean = false): Boolean {
+        val version = scopeVersion.get()
         val generation = turnVersion.get()
         if (change != Change.DELETE && !file.isValid) return false
         val absolute = PathUtil.toSystemIndependentPath(file.path)
@@ -321,7 +329,11 @@ open class SessionManager(private val project: Project) : Disposable {
             workspaceRoots().none { PathUtil.isUnderVfsRoot(it, absolute) }) return false
 
         return synchronized(scopeLock) {
-            if (generation != turnVersion.get()) return false
+            if (version != scopeVersion.get()) return false
+            if (generation != turnVersion.get()) {
+                // Revoke only the retained review. Never replay an old callback into a new turn.
+                return change == Change.DELETE && revokePublishedCreation(path)
+            }
             val verdict = changeScope.classifyOwnedVfsPath(absolute)
             if (verdict == ChangeScope.Verdict.IGNORE_METADATA) return false
             if (change == Change.DELETE) revokeCreation(path)
