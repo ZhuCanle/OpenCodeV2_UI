@@ -66,14 +66,15 @@ open class DiffViewerService(private val project: Project) : Disposable {
 
     internal fun isActive(batch: DiffReviewBatch): Boolean {
         if (project.isDisposed || activeBatch?.get() !== batch) return false
-        val opened = lastOpenedDiffFile ?: return true
+        val opened = lastOpenedDiffFile ?: return batch.hasAssignedRequest()
         val file = opened.get() ?: return false
         return file.isValid && FileEditorManager.getInstance(project).isFileOpen(file)
     }
 
     internal fun reviewGuard(batch: DiffReviewBatch, entry: DiffEntry): () -> Boolean {
         val generation = reviewGeneration.get()
-        return { generation == reviewGeneration.get() && isActive(batch) && batch.indexOf(entry) >= 0 }
+        val assignment = batch.assignment(entry) ?: return { false }
+        return { generation == reviewGeneration.get() && isActive(batch) && batch.assignment(entry) === assignment }
     }
 
     internal fun replace(batch: DiffReviewBatch, old: DiffEntry, next: DiffEntry) {
@@ -108,12 +109,16 @@ open class DiffViewerService(private val project: Project) : Disposable {
         })
 
         logger.info("[DiffViewer] Showing ${requests.size} files")
-        DiffManager.getInstance().showDiff(project, chain, DiffDialogHints.DEFAULT)
+        showChain(batch, chain)
 
         // Cleanup listener if not triggered
         ApplicationManager.getApplication().invokeLater {
             try { connection.disconnect() } catch (_: Exception) {}
         }
+    }
+
+    internal open fun showChain(batch: DiffReviewBatch, chain: SimpleDiffRequestChain) {
+        DiffManager.getInstance().showDiff(project, chain, DiffDialogHints.DEFAULT)
     }
 
     private fun closeLastOpenedDiff() {

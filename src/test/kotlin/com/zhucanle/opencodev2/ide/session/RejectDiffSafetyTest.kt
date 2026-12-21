@@ -1,12 +1,16 @@
 package com.zhucanle.opencodev2.ide.session
 
 import com.zhucanle.opencodev2.ide.connection.ConnectionAdapters
+import com.intellij.diff.DiffDialogHints
+import com.intellij.diff.chains.SimpleDiffRequestChain
+import com.intellij.diff.impl.DiffWindow
 import com.intellij.history.ByteContent
 import com.intellij.history.Label
 import com.intellij.openapi.application.ApplicationListener
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.runWriteAction
 import com.intellij.openapi.command.WriteCommandAction
+import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.VfsUtil
@@ -836,6 +840,77 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         }
         assertEquals(RefreshResult.Refused(StageResult.EXPIRED), result)
         assertTrue(manager.isPending(entry))
+    }
+
+    fun testDiffViewerServiceClosedWindowCannotReplaceReview() = checkWindowRefresh("C", true)
+
+    fun testDiffViewerServiceClosedWindowCannotRetireReview() = checkWindowRefresh("A", true)
+
+    fun testDiffViewerServiceOpenWindowRefreshes() = checkWindowRefresh("C", false)
+
+    private fun checkWindowRefresh(contents: String, close: Boolean) {
+        val session = project.service<SessionManager>()
+        session.activeBasePath = directory.path
+        val disk = File(directory, "window.txt").apply { writeText("B") }
+        val snapshot = TurnSnapshot(1, setOf(disk.name), setOf(disk.name), emptySet(), emptySet(), null,
+            capturedBeforeContent = mapOf(disk.name to "A"))
+        val entry = session.getProcessedDiffs(listOf(FileDiff(disk.name, "", 1, 1, "modified")), snapshot).single()
+        val viewer = object : DiffViewerService(project) {
+            lateinit var displayed: DiffReviewBatch
+            lateinit var closeWindow: () -> Unit
+            var shows = 0
+
+            override fun showChain(batch: DiffReviewBatch, chain: SimpleDiffRequestChain) {
+                shows++
+                displayed = batch
+                val window = object : DiffWindow(project, chain, DiffDialogHints.NON_MODAL) {
+                    fun attach() {
+                        init()
+                        processor.updateRequest()
+                        PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+                        assertSame(batch.requests(project).first(), processor.activeRequest)
+                    }
+
+                    fun closeWindow() {
+                        if (!wrapper.isDisposed) Disposer.dispose(wrapper)
+                    }
+                }
+                closeWindow = window::closeWindow
+                Disposer.register(testRootDisposable) { window.closeWindow() }
+                window.attach()
+            }
+        }
+        Disposer.register(testRootDisposable, viewer)
+        try {
+            viewer.showMultiFileDiff(listOf(entry))
+            val active = viewer.reviewGuard(viewer.displayed, entry)
+            assertTrue(active())
+            disk.writeText(contents)
+            val result = awaitResult<RefreshResult> { done ->
+                session.refreshDiff(entry, active) {
+                    if (it is RefreshResult.Replaced) viewer.replace(viewer.displayed, entry, it.entry)
+                    done(it)
+                }
+                if (close) viewer.closeWindow()
+            }
+            if (close) {
+                assertEquals(RefreshResult.Refused(StageResult.EXPIRED), result)
+                assertSame(entry, session.getDiffForFile(disk.name))
+                assertEquals(1, viewer.shows)
+                assertFalse(viewer.isActive(viewer.displayed))
+                // Reassign the same cached request without changing the service generation.
+                viewer.showChain(viewer.displayed, SimpleDiffRequestChain(viewer.displayed.requests(project)))
+                assertTrue(viewer.reviewGuard(viewer.displayed, entry)())
+            } else {
+                val next = (result as RefreshResult.Replaced).entry
+                assertTrue(session.isPending(next))
+                assertTrue(viewer.reviewGuard(viewer.displayed, next)())
+                assertEquals(2, viewer.shows)
+            }
+            assertFalse(active())
+        } finally {
+            session.activeBasePath = null
+        }
     }
 
     fun testUnsavedEditAtPublicationVetoesRefresh() {
