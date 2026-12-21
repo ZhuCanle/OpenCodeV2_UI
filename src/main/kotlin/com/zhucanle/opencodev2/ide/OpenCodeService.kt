@@ -151,6 +151,8 @@ class OpenCodeService internal constructor(
 
     private val connections = ConnectionManager(adapters) { project.isDisposed }
     internal val connected get() = connections.connected
+    internal fun connectionStats() = connections.stats
+    internal val terminalStatus get() = terminalBackend?.status
     @Volatile private var apiClient = initialClient
     private var reviewEndpoint: Triple<String, Int, String?>? = null
     private var versionWarningShown = false
@@ -613,12 +615,18 @@ class OpenCodeService internal constructor(
     private fun discover(context: ConnectionContext, recovering: Boolean = false) {
         val lastStream = connections.successfulStreams
         connections.worker(context) {
-            val binary = (adapters.binary ?: ::detectOpenCodeBinary)()
-            if (!connections.valid(context)) return@worker
-            val endpoint = binary?.let { adapters.discover(it) }
+            val (binary, endpoint) = try {
+                val executable = (adapters.binary ?: ::detectOpenCodeBinary)()
+                if (!connections.valid(context)) return@worker
+                executable to executable?.let { adapters.discover(it) }
+            } catch (error: Exception) {
+                if (!recovering) connections.discoveryFailed(context)
+                throw error
+            }
             connections.ui(context) {
                 if (binary == null || endpoint == null) {
                     if (recovering) return@ui
+                    connections.discoveryFailed(context)
                     val message = if (binary == null) "OpenCode CLI not found." else "OpenCode service unavailable."
                     Messages.showErrorDialog(project, message, "OpenCode")
                     return@ui

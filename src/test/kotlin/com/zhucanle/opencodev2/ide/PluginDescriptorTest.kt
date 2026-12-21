@@ -13,6 +13,16 @@ import javax.xml.parsers.DocumentBuilderFactory
  * JCEF browsers.
  */
 class PluginDescriptorTest {
+    @Test
+    fun diagnosticsIsSearchableFromTools() {
+        val actions = parse("plugin.xml").getElementsByTagName("action")
+        val action = (0 until actions.length).map { actions.item(it) as org.w3c.dom.Element }
+            .single { it.getAttribute("text") == "OpenCode Diagnostics" }
+        assertTrue(action.getAttribute("id").isNotBlank())
+        assertTrue(action.getAttribute("class") == "com.zhucanle.opencodev2.ide.diagnostics.DiagnosticsAction")
+        assertTrue(action.getElementsByTagName("add-to-group").item(0)
+            .attributes.getNamedItem("group-id").nodeValue == "ToolsMenu")
+    }
 
     private fun readDescriptor(name: String) =
         javaClass.getResourceAsStream("/META-INF/$name")

@@ -4,6 +4,12 @@ import com.zhucanle.opencodev2.ide.api.OpenCodeApiClient
 import com.zhucanle.opencodev2.ide.api.SseAuthException
 import com.zhucanle.opencodev2.ide.api.SseEventListener
 import com.zhucanle.opencodev2.ide.api.models.OpenCodeEvent
+import com.zhucanle.opencodev2.ide.diagnostics.ConnectionState
+import com.zhucanle.opencodev2.ide.diagnostics.ConnectionStats
+import com.zhucanle.opencodev2.ide.diagnostics.Failure
+import com.zhucanle.opencodev2.ide.diagnostics.FailureKind
+import com.zhucanle.opencodev2.ide.diagnostics.StreamState
+import com.zhucanle.opencodev2.ide.diagnostics.validatedVersion
 import com.zhucanle.opencodev2.ide.util.ReconnectPolicy
 import com.zhucanle.opencodev2.ide.util.ServiceEndpoint
 
@@ -31,19 +37,41 @@ internal class ConnectionManager(
     private var everConnected = false
     private var credentialsRejected = false
     private var initialFailureReported = false
+    private var attempted = false
     @Volatile private var attempt = 0L
     @Volatile var successfulStreams = 0L
         private set
+    @Volatile var stats = ConnectionStats()
+        private set
+
+    @Synchronized
+    fun discoveryFailed(context: ConnectionContext) {
+        if (valid(context)) stats = stats.copy(
+            state = ConnectionState.FAILED, failure = Failure(FailureKind.DISCOVERY)
+        )
+    }
 
     fun valid(context: ConnectionContext) = !disposed && current === context && !expired()
 
-    @Synchronized
     fun begin(
         local: Boolean, web: Boolean, directory: String?, endpoint: ServiceEndpoint? = null,
         remoteRoot: String? = null, binary: String? = null
+    ) = start(local, web, directory, endpoint, remoteRoot, binary, continuing = false)
+
+    @Synchronized
+    private fun start(
+        local: Boolean, web: Boolean, directory: String?, endpoint: ServiceEndpoint?,
+        remoteRoot: String? = null, binary: String? = null, continuing: Boolean
     ): ConnectionContext {
         if (disposed) return current
+        if (!continuing) attempted = false
         current = ConnectionContext(current.generation + 1, local, web, directory, endpoint, remoteRoot, binary)
+        val state = when {
+            endpoint != null -> ConnectionState.CONNECTING
+            local -> ConnectionState.DISCOVERING
+            else -> ConnectionState.IDLE
+        }
+        stats = stats.copy(state = state, stream = StreamState.CLOSED, version = null)
         synchronized(jobs) { jobs.toList() }.forEach { it.cancel(true) }
         listener?.disconnect()
         listener = null
@@ -66,14 +94,14 @@ internal class ConnectionManager(
     ): ConnectionContext? {
         if (!valid(context) || !context.local || credentialsRejected || connected ||
             successfulStreams != lastStream || endpoint == context.endpoint) return null
-        return begin(true, context.web, context.directory, endpoint, binary = binary)
+        return start(true, context.web, context.directory, endpoint, binary = binary, continuing = true)
     }
 
     @Synchronized
     fun restart(context: ConnectionContext): ConnectionContext {
         if (!valid(context)) return current
-        return begin(context.local, context.web, context.directory, context.endpoint.takeUnless { context.local },
-            context.remoteRoot)
+        return start(context.local, context.web, context.directory, context.endpoint.takeUnless { context.local },
+            context.remoteRoot, continuing = true)
     }
 
     @Synchronized
@@ -123,9 +151,20 @@ internal class ConnectionManager(
     }
 
     /** Each attempt owns exactly one handshake. A new stream always re-seeds ownership. */
-    fun connect(context: ConnectionContext, client: OpenCodeApiClient, directory: String, events: Events) {
+    fun connect(context: ConnectionContext, client: OpenCodeApiClient, directory: String, events: Events) =
+        connectAttempt(context, client, directory, events, null)
+
+    private fun connectAttempt(
+        context: ConnectionContext, client: OpenCodeApiClient, directory: String, events: Events,
+        retryOf: Long?
+    ) {
         val id = synchronized(this) {
             if (!valid(context) || credentialsRejected || listener != null) return
+            if (retryOf != null && attempt != retryOf) return
+            // Count real handshakes after the first, including manual retries and rediscovery.
+            val retries = if (attempted) stats.retries + 1 else stats.retries
+            stats = stats.copy(state = ConnectionState.CONNECTING, retries = retries)
+            attempted = true
             ++attempt
         }
         fun publish(action: () -> Unit) = synchronized(this) {
@@ -133,12 +172,22 @@ internal class ConnectionManager(
         }
         fun failed(status: Int? = null) {
             val retryId = ++attempt
+            val denied = status == 401 || status == 403
+            val kind = when {
+                denied -> FailureKind.AUTHENTICATION
+                listener != null -> FailureKind.SSE
+                else -> FailureKind.CONNECTION
+            }
+            stats = stats.copy(
+                state = if (denied) ConnectionState.REJECTED else ConnectionState.RETRY_WAIT,
+                stream = StreamState.CLOSED, failure = Failure(kind)
+            )
             listener = null
             if (connected) {
                 connected = false
                 events.lost()
             }
-            if (status == 401 || status == 403) {
+            if (denied) {
                 // Only a manual retry or a new connection may start another credential generation.
                 credentialsRejected = true
                 events.rejected()
@@ -151,12 +200,13 @@ internal class ConnectionManager(
             }
             events.recover(policy.onFailure(context.local, System.currentTimeMillis()))
             worker(context, RETRY_INTERVAL_MS) {
-                if (attempt == retryId) connect(context, client, directory, events)
+                connectAttempt(context, client, directory, events, retryId)
             }
         }
         try {
             val version = client.readInfo()
             if (!valid(context)) return
+            publish { stats = stats.copy(version = validatedVersion(version)) }
             val ids = client.getSessions(directory).map { it.id }
             publish {
                 events.seeded(ids, version)
@@ -172,6 +222,7 @@ internal class ConnectionManager(
                         publish {
                             successfulStreams++
                             connected = true
+                            stats = stats.copy(state = ConnectionState.CONNECTED, stream = StreamState.OPEN)
                             policy.onConnected()
                             if (!everConnected) events.opened()
                             everConnected = true
@@ -181,6 +232,7 @@ internal class ConnectionManager(
                     local = context.local
                 )
                 listener = stream
+                stats = stats.copy(stream = StreamState.OPENING)
                 stream.connect()
             }
         } catch (error: Exception) {

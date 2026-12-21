@@ -32,6 +32,11 @@
   <depends optional="true" config-file="opencode-web-support.xml">com.intellij.modules.jcef</depends>
 
   <actions>
+    <action id="OpenCodeV2.Diagnostics"
+            class="com.zhucanle.opencodev2.ide.diagnostics.DiagnosticsAction"
+            text="OpenCode Diagnostics">
+      <add-to-group group-id="ToolsMenu" anchor="last"/>
+    </action>
     <action id="OpenCodeV2.ReviewPending"
             class="com.zhucanle.opencodev2.ide.diff.ReviewPendingAction"
             text="Review Pending OpenCode Changes">

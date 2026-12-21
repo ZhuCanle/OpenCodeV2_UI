@@ -2,6 +2,7 @@ package com.zhucanle.opencodev2.ide.session
 
 import com.zhucanle.opencodev2.ide.api.models.DiffEntry
 import com.zhucanle.opencodev2.ide.api.models.FileDiff
+import com.zhucanle.opencodev2.ide.diagnostics.ReviewStats
 import com.zhucanle.opencodev2.ide.session.FileSnapshotStore.Companion.MAX_SNAPSHOT_BYTES
 import com.zhucanle.opencodev2.ide.util.PathUtil
 import com.zhucanle.opencodev2.ide.util.WorkspacePaths
@@ -140,6 +141,11 @@ open class SessionManager(private val project: Project) : Disposable {
 
     internal fun vfsStats(): VfsStats = vfsCounters.snapshot()
     internal fun cacheStats(): CacheStats = lastKnownFileStates.stats()
+    internal val pendingCount get() = pendingDiffs.size
+
+    // All outcomes are published on the EDT. Keep totals across workspace resets.
+    @Volatile internal var reviewStats = ReviewStats()
+        private set
 
     // ==================== Pending Diffs ====================
     
@@ -815,19 +821,26 @@ open class SessionManager(private val project: Project) : Disposable {
     fun acceptDiff(entry: DiffEntry, onComplete: ((Boolean) -> Unit)? = null) {
         // Only the explicit editor action may stage a refreshed snapshot, never a bulk caller.
         if (entry.refreshed) {
-            ApplicationManager.getApplication().invokeLater { onComplete?.invoke(false) }
+            ApplicationManager.getApplication().invokeLater {
+                reviewStats = reviewStats.accept(StageResult.UNSAFE)
+                onComplete?.invoke(false)
+            }
             return
         }
         acceptWithResult(entry) { onComplete?.invoke(it == StageResult.SUCCESS) }
     }
 
     internal fun acceptWithResult(entry: DiffEntry, complete: (StageResult) -> Unit) {
+        fun finish(result: StageResult) {
+            reviewStats = reviewStats.accept(result)
+            complete(result)
+        }
         val app = ApplicationManager.getApplication()
         val (basePath, version) = synchronized(scopeLock) {
             val pending = isPending(entry)
             if (!pending || !entry.canApply) {
                 val result = if (pending) StageResult.UNSAFE else StageResult.EXPIRED
-                app.invokeLater { complete(result) }
+                app.invokeLater { finish(result) }
                 return
             }
             currentBasePath() to scopeVersion.get()
@@ -849,7 +862,7 @@ open class SessionManager(private val project: Project) : Disposable {
             app.invokeLater {
                 val valid = !project.isDisposed && isCurrentScope(version) &&
                     (outcome == StageResult.SUCCESS || isPending(entry))
-                complete(if (valid) outcome else StageResult.EXPIRED)
+                finish(if (valid) outcome else StageResult.EXPIRED)
             }
         }
     }
@@ -1027,9 +1040,13 @@ open class SessionManager(private val project: Project) : Disposable {
      * Reject a diff: restore file to its original state.
      */
     fun rejectDiff(entry: DiffEntry, onComplete: ((Boolean) -> Unit)? = null) {
+        fun finish(success: Boolean) {
+            reviewStats = reviewStats.reject(success)
+            onComplete?.invoke(success)
+        }
         val app = ApplicationManager.getApplication()
         if (entry.refreshed || !isPending(entry)) {
-            app.invokeLater { onComplete?.invoke(false) }
+            app.invokeLater { finish(false) }
             return
         }
         val (base, version) = synchronized(scopeLock) { currentBasePath() to scopeVersion.get() }
@@ -1045,7 +1062,7 @@ open class SessionManager(private val project: Project) : Disposable {
             app.invokeLater {
                 val current = success && isCurrentScope(version) && !project.isDisposed
                 if (current) createSystemLabel("OpenCode Rejected: ${entry.file}")
-                onComplete?.invoke(current)
+                finish(current)
             }
         }
     }
