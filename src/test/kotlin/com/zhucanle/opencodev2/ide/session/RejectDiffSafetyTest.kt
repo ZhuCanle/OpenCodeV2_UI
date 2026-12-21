@@ -753,6 +753,36 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         assertSame(entry, manager.getDiffForFile(file.name))
     }
 
+    fun testSaveDuringFinalStageReadKeepsIndexUnchanged() = checkSaveDuringStageRead(true)
+
+    fun testOpenAndSaveDuringFinalStageReadKeepsIndexUnchanged() = checkSaveDuringStageRead(false)
+
+    private fun checkSaveDuringStageRead(openFirst: Boolean) {
+        git("init")
+        val file = createFile("save-race.txt", "AI edit")
+        git("add", file.name)
+        val documents = FileDocumentManager.getInstance()
+        val opened = if (openFirst) checkNotNull(documents.getDocument(file)) else null
+        assertSame(opened, documents.getCachedDocument(file))
+        val app = ApplicationManager.getApplication()
+        var reads = 0
+        Disposer.dispose(manager)
+        manager = object : SessionManager(project) {
+            override fun readStageSnapshot(target: File): FileState {
+                check(!app.isDispatchThread && !app.isReadAccessAllowed)
+                val state = super.readStageSnapshot(target)
+                if (++reads == 2) app.invokeAndWait { saveUserEdit(file) }
+                return state
+            }
+        }.apply { activeBasePath = directory.path }
+        val entry = pending(file.name, "modified")
+        val result = stage(entry)
+        assertEquals("saved by user", File(file.path).readText())
+        assertEquals("AI edit", git("show", ":${file.name}"))
+        assertEquals(StageResult.CHANGED, result)
+        assertSame(entry, manager.getDiffForFile(file.name))
+    }
+
     fun testUnsavedDocumentBlocksStaging() {
         git("init")
         val file = createFile("unsaved.txt", "AI edit")

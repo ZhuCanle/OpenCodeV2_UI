@@ -13,6 +13,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.runReadAction
 import com.intellij.openapi.application.runWriteAction
 import com.intellij.openapi.diagnostic.Logger
+import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
@@ -840,6 +841,29 @@ open class SessionManager(private val project: Project) : Disposable {
         }
     }
 
+    internal open fun readStageSnapshot(target: File): FileState = FileSnapshotStore.read(target)
+
+    private data class StageDocument(
+        val file: VirtualFile?,
+        val fileStamp: Long?,
+        val document: Document?,
+        val documentStamp: Long?,
+        val unsaved: Boolean
+    )
+
+    private fun stageDocuments(paths: List<String>): List<StageDocument> = runReadAction {
+        val fs = LocalFileSystem.getInstance()
+        val documents = FileDocumentManager.getInstance()
+        paths.map { path ->
+            val file = fs.findFileByPathIfCached(path)
+            val document = file?.let(documents::getCachedDocument)
+            StageDocument(
+                file, file?.modificationStamp, document, document?.modificationStamp,
+                document != null && documents.isDocumentUnsaved(document)
+            )
+        }
+    }
+
     private fun stageChecked(entry: DiffEntry, base: String?, current: () -> Boolean): StageResult {
         val absolute = PathUtil.resolveLiteralPath(base, entry.file) ?: return StageResult.UNSAFE
         val target = PathUtil.checkedPath(workspaceRoots(), absolute) ?: return StageResult.UNSAFE
@@ -847,25 +871,22 @@ open class SessionManager(private val project: Project) : Disposable {
         val root = generateSequence(file.parentFile) { it.parentFile }.firstOrNull { File(it, ".git").exists() }
             ?: return StageResult.NO_REPOSITORY
         val expected = if (entry.diff.deleted) FileState.Absent else FileState.Text(entry.resolvedAfter)
+        val paths = listOf(absolute, file.invariantSeparatorsPath).distinct()
         val staging = GitStageService {
             if (!current()) return@GitStageService StageResult.EXPIRED
             if (PathUtil.checkedPath(workspaceRoots(), absolute) != target) return@GitStageService StageResult.UNSAFE
-            val actual = FileSnapshotStore.read(file)
+            // A save during the unlocked disk read can leave a clean document and stale bytes.
+            val before = stageDocuments(paths)
+            if (before.any { it.unsaved }) return@GitStageService StageResult.UNSAVED
+            val actual = readStageSnapshot(file)
             if (actual == FileState.Unknown || PathUtil.checkedPath(workspaceRoots(), absolute) != target) {
                 return@GitStageService StageResult.UNSAFE
             }
-            val documents = FileDocumentManager.getInstance()
-            val unsaved = runReadAction {
-                val fs = LocalFileSystem.getInstance()
-                listOf(absolute, file.invariantSeparatorsPath).any { path ->
-                    fs.findFileByPathIfCached(path)?.let(documents::getCachedDocument)
-                        ?.let(documents::isDocumentUnsaved) == true
-                }
-            }
+            val after = stageDocuments(paths)
             when {
                 !current() -> StageResult.EXPIRED
-                unsaved -> StageResult.UNSAVED
-                actual != expected -> StageResult.CHANGED
+                after.any { it.unsaved } -> StageResult.UNSAVED
+                before != after || actual != expected -> StageResult.CHANGED
                 else -> StageResult.SUCCESS
             }
         }
