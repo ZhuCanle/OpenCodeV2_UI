@@ -10,6 +10,8 @@ import com.zhucanle.opencodev2.ide.terminal.TerminalStatus
 import com.zhucanle.opencodev2.ide.terminal.OpenCodeTerminalFileEditorProvider
 import com.zhucanle.opencodev2.ide.terminal.OpenCodeTerminalVirtualFile
 import com.zhucanle.opencodev2.ide.terminal.TerminalBackend
+import com.zhucanle.opencodev2.ide.terminal.TerminalPreference
+import com.zhucanle.opencodev2.ide.diagnostics.OpenCodeDiagnostics
 
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
@@ -162,6 +164,23 @@ class TerminalPasteTest : BasePlatformTestCase() {
         assertTrue(closed)
     }
 
+    fun testDiagnosticsReadsCurrentPreferenceForRunningTerminal() {
+        val service = project.getService(OpenCodeService::class.java)
+        Options.terminalEngine = if (TerminalPreference.current() == CLASSIC) Engine.REWORKED else Engine.CLASSIC
+        Tabs.current = Tabs()
+        val running = open(runtime())
+        val field = OpenCodeService::class.java.getDeclaredField("terminalBackend").apply { isAccessible = true }
+        val previous = field.get(service)
+        try {
+            field.set(service, running)
+            val text = OpenCodeDiagnostics(project).snapshot().render()
+            assertTrue("Configured engine: ${TerminalPreference.current()}" in text)
+            assertTrue("Actual engine: ${running.status.actual}" in text)
+        } finally {
+            field.set(service, previous)
+        }
+    }
+
     fun testConversionFailureDisposesTheUnconvertedWidget() {
         var disposed = 0
         val raw = Proxy.newProxyInstance(
@@ -175,7 +194,8 @@ class TerminalPasteTest : BasePlatformTestCase() {
                 else -> null
             }
         } as TerminalWidget
-        val result = runCatching { TerminalBackend.create(project, "/work", "test") { raw } }
+        Options.terminalEngine = Engine.CLASSIC
+        val result = runCatching { TerminalBackend.create(project, "/work", "test", runtime()) { raw } }
         assertTrue(result.isFailure)
         assertEquals(1, disposed)
     }

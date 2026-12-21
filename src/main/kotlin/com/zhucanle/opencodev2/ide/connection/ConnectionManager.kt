@@ -45,10 +45,13 @@ internal class ConnectionManager(
         private set
 
     @Synchronized
-    fun discoveryFailed(context: ConnectionContext) {
-        if (valid(context)) stats = stats.copy(
-            state = ConnectionState.FAILED, failure = Failure(FailureKind.DISCOVERY)
+    fun discoveryFailed(context: ConnectionContext, lastStream: Long): Boolean {
+        if (!valid(context) || credentialsRejected || connected || successfulStreams != lastStream) return false
+        stats = stats.copy(
+            state = if (context.endpoint == null) ConnectionState.FAILED else stats.state,
+            failure = Failure(FailureKind.DISCOVERY)
         )
+        return true
     }
 
     fun valid(context: ConnectionContext) = !disposed && current === context && !expired()

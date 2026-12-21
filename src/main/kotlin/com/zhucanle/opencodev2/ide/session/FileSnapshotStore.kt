@@ -39,6 +39,15 @@ internal class FileSnapshotStore {
     }
 
     @Synchronized
+    fun invalidateMatching(matches: (String) -> Boolean) {
+        contents.entries.removeIf { (path, text) ->
+            if (!matches(path)) return@removeIf false
+            weight -= cost(path, text)
+            true
+        }
+    }
+
+    @Synchronized
     fun snapshot(): Map<String, String> = contents.toMap()
 
     @Synchronized

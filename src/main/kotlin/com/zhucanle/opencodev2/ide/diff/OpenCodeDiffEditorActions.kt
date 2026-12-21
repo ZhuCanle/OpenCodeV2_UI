@@ -30,15 +30,15 @@ internal class AcceptFromDiffEditorAction(
         val entry = displayedEntry
         val viewer = project.service<DiffViewerService>()
         val active = viewer.reviewGuard(batch, entry)
-        val previousIndex = batch.remaining(sessionManager).indexOfFirst { it === entry }
-        if (!active() || previousIndex < 0) {
+        if (!active() || batch.indexOf(entry) < 0 || !sessionManager.canDecide(entry)) {
             Messages.showWarningDialog(project, StageResult.EXPIRED.message, "Accept Failed")
             return
         }
+        val reconcile = viewer.afterDecision(batch, entry)
         sessionManager.acceptWithResult(entry) { result ->
+            if (result == StageResult.SUCCESS) return@acceptWithResult reconcile()
             if (!active()) return@acceptWithResult
             when (result) {
-                StageResult.SUCCESS -> viewer.advance(batch, previousIndex)
                 StageResult.CHANGED -> offerRefresh(project, sessionManager, viewer, active)
                 else -> Messages.showWarningDialog(project, result.message, "Accept Failed")
             }
@@ -84,8 +84,7 @@ internal class AcceptFromDiffEditorAction(
 
     override fun update(e: AnActionEvent) {
         val project = e.project
-        val enabled = project != null && project.service<SessionManager>().isPending(displayedEntry)
-        e.presentation.isEnabled = enabled && displayedEntry.canApply
+        e.presentation.isEnabled = project?.service<SessionManager>()?.canDecide(displayedEntry) == true
     }
 }
 
@@ -108,7 +107,7 @@ internal class RejectFromDiffEditorAction(
         if (entry.refreshed) return
         val viewer = project.service<DiffViewerService>()
         val active = viewer.reviewGuard(batch, entry)
-        if (!active() || !sessionManager.isPending(entry)) {
+        if (!active() || !sessionManager.canDecide(entry)) {
             Messages.showWarningDialog(project, "This diff is out of date. Review the latest diff before rejecting.", "Reject Failed")
             return
         }
@@ -141,21 +140,19 @@ internal class RejectFromDiffEditorAction(
         )
 
         if (confirm != Messages.YES || !active()) return
-        if (!sessionManager.isPending(entry)) {
+        if (!sessionManager.canDecide(entry)) {
             Messages.showWarningDialog(project, "This review has already changed or closed.", "Reject Failed")
             return
         }
 
-        val before = batch.remaining(sessionManager)
-        val previousIndex = before.indexOfFirst { it === entry }
-        if (previousIndex < 0) return
+        if (batch.indexOf(entry) < 0) return
+        val reconcile = viewer.afterDecision(batch, entry)
 
         // Use the callback to navigate after reject completes (no more ProgressManager race)
         sessionManager.rejectDiff(entry) { success ->
-            if (!active()) return@rejectDiff
             if (success) {
-                viewer.advance(batch, previousIndex)
-            } else {
+                reconcile()
+            } else if (active()) {
                 Messages.showWarningDialog(project,
                     "Could not restore $filePath. The file may have changed since this diff was captured. " +
                         "Review the current file before rejecting.", "Reject Failed")
@@ -165,7 +162,7 @@ internal class RejectFromDiffEditorAction(
 
     override fun update(e: AnActionEvent) {
         val project = e.project
-        e.presentation.isEnabled = !displayedEntry.refreshed && displayedEntry.canApply &&
-            project?.service<SessionManager>()?.isPending(displayedEntry) == true
+        e.presentation.isEnabled = !displayedEntry.refreshed &&
+            project?.service<SessionManager>()?.canDecide(displayedEntry) == true
     }
 }

@@ -12,6 +12,8 @@ import com.zhucanle.opencodev2.ide.api.OpenCodeApiClient
 import com.zhucanle.opencodev2.ide.api.models.FileDiff
 import com.zhucanle.opencodev2.ide.api.models.SessionStepEndedEvent
 import com.zhucanle.opencodev2.ide.diff.DiffViewerService
+import com.zhucanle.opencodev2.ide.diagnostics.FailureKind
+import com.zhucanle.opencodev2.ide.diagnostics.ConnectionState
 import com.zhucanle.opencodev2.ide.integration.FakeOpenCodeServer
 import com.zhucanle.opencodev2.ide.session.SessionManager
 import com.zhucanle.opencodev2.ide.terminal.TerminalTextWriter
@@ -258,6 +260,48 @@ class OpenCodeConnectionRecoveryTest : BasePlatformTestCase() {
             release.countDown()
             Disposer.dispose(instance)
             Disposer.dispose(slow)
+        }
+    }
+
+    fun testEmptyRediscoveryRecordsFailure() = checkRediscovery(false, false)
+
+    fun testThrowingRediscoveryRecordsFailure() = checkRediscovery(true, false)
+
+    fun testDelayedRediscoveryCannotOverwriteRecoveredStream() = checkRediscovery(false, true)
+
+    private fun checkRediscovery(fail: Boolean, recover: Boolean) {
+        var initial = true
+        val instance = OpenCodeService(project, ConnectionAdapters(
+            schedule = { _, job -> retries.add(job) },
+            ui = { notifications.add(it) },
+            binary = { "local-cli" },
+            discover = {
+                if (initial) {
+                    initial = false
+                    ServiceEndpoint("127.0.0.1", server.activePort, "local")
+                } else if (fail) error("private") else null
+            },
+            openWeb = { _, _, _, complete -> complete(true) }
+        ), manager)
+        try {
+            server.setSessions("{}", 500)
+            instance.processConnectionChoice(ConnectionInfo(true, "", 0, null, true))
+            retries.remove().run()
+            notifications.remove().run()
+            repeat(3) { retries.remove().run() }
+            if (recover) {
+                server.setSessions("""{"data":[]}""")
+                retries.remove().run()
+                val deadline = System.currentTimeMillis() + 3000
+                while (!instance.connected && System.currentTimeMillis() < deadline) Thread.sleep(10)
+                assertTrue(instance.connected)
+            }
+            if (!fail) notifications.remove().run()
+            val stats = instance.connectionStats()
+            assertEquals(if (recover) FailureKind.CONNECTION else FailureKind.DISCOVERY, stats.failure?.kind)
+            assertEquals(if (recover) ConnectionState.CONNECTED else ConnectionState.RETRY_WAIT, stats.state)
+        } finally {
+            Disposer.dispose(instance)
         }
     }
 

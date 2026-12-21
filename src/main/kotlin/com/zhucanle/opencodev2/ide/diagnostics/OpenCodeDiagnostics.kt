@@ -25,7 +25,7 @@ internal class OpenCodeDiagnostics(private val project: Project) {
             PluginManagerCore.getPlugin(PluginId.getId("com.zhucanle.opencodev2.ide"))?.version,
             ApplicationInfo.getInstance().fullVersion,
             service?.connectionStats() ?: ConnectionStats(),
-            terminal, terminal?.configured ?: TerminalPreference.current(),
+            terminal, TerminalPreference.current(),
             sessions?.vfsStats(), sessions?.cacheStats(), sessions?.pendingCount,
             sessions?.reviewStats ?: ReviewStats()
         )

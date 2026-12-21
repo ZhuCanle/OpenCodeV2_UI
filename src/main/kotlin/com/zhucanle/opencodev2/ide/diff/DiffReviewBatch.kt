@@ -38,6 +38,8 @@ internal class DiffReviewBatch(entries: List<DiffEntry>) {
 
     fun hasAssignedRequest() = cache.values.any { it.assignment != null }
 
+    fun assignedEntry() = entries.firstOrNull { assignment(it) != null }
+
     fun indexOf(entry: DiffEntry) = entries.indexOfFirst { it === entry }
 
     fun replace(old: DiffEntry, next: DiffEntry): Boolean {

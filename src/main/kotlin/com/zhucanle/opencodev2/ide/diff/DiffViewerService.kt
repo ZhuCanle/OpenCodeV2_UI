@@ -29,6 +29,7 @@ open class DiffViewerService(private val project: Project) : Disposable {
     private var lastOpenedDiffFile: WeakReference<VirtualFile>? = null
     private var activeBatch: WeakReference<DiffReviewBatch>? = null
     private val reviewGeneration = AtomicLong()
+    private var displayToken = Any()
 
     /** Path ownership can canonicalize external roots. Only identity checks belong on the EDT. */
     internal fun reopen(manager: SessionManager, load: () -> List<DiffEntry>): Future<*> {
@@ -54,6 +55,7 @@ open class DiffViewerService(private val project: Project) : Disposable {
         if (entries.isEmpty()) return
         val batch = DiffReviewBatch(entries)
         if (batch.remaining(project.service()).isEmpty()) return
+        reviewGeneration.incrementAndGet()
         activeBatch = WeakReference(batch)
         showBatch(batch, initialIndex ?: 0)
     }
@@ -62,6 +64,23 @@ open class DiffViewerService(private val project: Project) : Disposable {
         if (!isActive(batch)) return
         batch.remaining(project.service<SessionManager>())
         showBatch(batch, index)
+    }
+
+    // A sibling can finish after navigation or a same-batch rebuild. Reconcile the live
+    // chain, but never revive a closed review or supersede a pending history reopen.
+    internal fun afterDecision(batch: DiffReviewBatch, entry: DiffEntry): () -> Unit {
+        val generation = reviewGeneration.get()
+        val manager = project.service<SessionManager>()
+        val scope = manager.reviewScope
+        return {
+            val index = batch.indexOf(entry)
+            if (index >= 0 && generation == reviewGeneration.get() && manager.isCurrentScope(scope) && isActive(batch)) {
+                val selected = batch.assignedEntry()
+                val remaining = batch.remaining(manager)
+                val preferred = remaining.indexOfFirst { it === selected }
+                showBatch(batch, if (preferred >= 0) preferred else index)
+            }
+        }
     }
 
     internal fun isActive(batch: DiffReviewBatch): Boolean {
@@ -73,8 +92,12 @@ open class DiffViewerService(private val project: Project) : Disposable {
 
     internal fun reviewGuard(batch: DiffReviewBatch, entry: DiffEntry): () -> Boolean {
         val generation = reviewGeneration.get()
+        val display = displayToken
         val assignment = batch.assignment(entry) ?: return { false }
-        return { generation == reviewGeneration.get() && isActive(batch) && batch.assignment(entry) === assignment }
+        return {
+            generation == reviewGeneration.get() && display === displayToken &&
+                isActive(batch) && batch.assignment(entry) === assignment
+        }
     }
 
     internal fun replace(batch: DiffReviewBatch, old: DiffEntry, next: DiffEntry) {
@@ -86,7 +109,7 @@ open class DiffViewerService(private val project: Project) : Disposable {
     }
 
     private fun showBatch(batch: DiffReviewBatch, index: Int) {
-        reviewGeneration.incrementAndGet()
+        displayToken = Any()
         closeLastOpenedDiff()
         val requests = batch.requests(project)
         if (requests.isEmpty()) {

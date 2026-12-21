@@ -19,6 +19,7 @@ import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileEvent
 import com.intellij.testFramework.LightVirtualFile
 import com.intellij.testFramework.PlatformTestUtil
+import com.intellij.testFramework.replaceService
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.zhucanle.opencodev2.ide.OpenCodeService
 import com.zhucanle.opencodev2.ide.api.OpenCodeApiClient
@@ -613,6 +614,55 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         assertSame(current, manager.getDiffForFile(file.name))
     }
 
+    fun testRenameRevokesPublishedCreation() = checkRelocation("rename")
+
+    fun testMoveRevokesPublishedCreation() = checkRelocation("move")
+
+    fun testDirectoryDeletionRevokesChildCreation() = checkRelocation("delete")
+
+    fun testDirectoryRenameRevokesChildCreation() = checkRelocation("directory")
+
+    private fun checkRelocation(operation: String) {
+        val name = "src/a.txt"
+        val vf = createFile(name, "same")
+        val sibling = createFile("src2/a.txt", "other")
+        val entry = pending(name, "added")
+        val unrelated = pending("src2/a.txt", "added")
+        manager.updateKnownState(listOf(name, "src2/a.txt"))
+        runWriteAction {
+            when (operation) {
+                "rename" -> vf.rename(this, "b.txt")
+                "move" -> vf.move(this, sibling.parent.createChildDirectory(this, "nested"))
+                "delete" -> vf.parent.delete(this)
+                else -> vf.parent.rename(this, "renamed")
+            }
+        }
+        val replacement = createFile(name, "same")
+        assertFalse(reject(entry))
+        assertFalse(manager.isPending(entry))
+        assertEquals("same", VfsUtil.loadText(replacement))
+        assertTrue(manager.isPending(unrelated))
+        assertEquals(setOf("src2/a.txt"), manager.getKnownFilePaths())
+    }
+
+    fun testDirectoryMoveVetoesFrozenAndLateCreationAtBothEnds() {
+        val parent = createFile("src/marker", "").parent
+        val target = createFile("dest/marker", "").parent
+        assertEquals(1, parent.children.size)
+        manager.onTurnStart("s")
+        val names = setOf("src/a.txt", "dest/src/a.txt")
+        createFile("src/a.txt", "same")
+        names.forEach { manager.onFileEdited("s", it) }
+        val snapshot = checkNotNull(manager.onTurnEnd("s")).copy(baselineLabel = null)
+        assertTrue("src/a.txt" in snapshot.aiCreatedFiles)
+        runWriteAction { parent.move(this, target) }
+        createFile("src/a.txt", "same")
+        val entries = manager.getProcessedDiffs(names.map { FileDiff(it, "", 1, 0, "added") },
+            snapshot.copy(aiCreatedFiles = names))
+        assertFalse(entries.any { it.canApply || it.isNewFile })
+        assertFalse(manager.getKnownFilePaths().any { it in names })
+    }
+
     fun testDeletionAfterPublicationInvalidatesIdenticalRecreation() {
         val vf = createFile("published.txt", "same")
         val name = vf.name
@@ -1079,6 +1129,92 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
             Thread.sleep(10)
         }
         return checkNotNull(accepted)
+    }
+
+    fun testRejectReservesBeforeDispatchAndReleasesOnFailure() {
+        git("init")
+        val file = createFile("locked.txt", "AI")
+        val entry = pending(file.name, "modified")
+        runWriteAction { VfsUtil.saveText(file, "later") }
+        val result = awaitResult<Boolean> { done ->
+            runWriteAction {
+                manager.rejectDiff(entry, done)
+                assertFalse(manager.canDecide(entry))
+            }
+        }
+        assertFalse(result)
+        assertTrue(manager.canDecide(entry))
+        assertEquals(StageResult.CHANGED, stage(entry))
+        assertTrue(manager.canDecide(entry))
+        assertTrue(refresh(entry) is RefreshResult.Replaced)
+    }
+
+    fun testStagingExcludesRejectAndRefreshUntilGitFinishes() {
+        git("init")
+        createFile("a.txt", "AI")
+        File(directory, ".gitattributes").writeText("a.txt filter=hold\n")
+        git("config", "filter.hold.clean", "cat; touch entered; while test ! -f release; do sleep 0.05; done")
+        val entry = pending("a.txt", "modified")
+        val result = awaitResult<StageResult> { done ->
+            manager.acceptWithResult(entry, done)
+            try {
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!File(directory, "entered").exists() && System.nanoTime() < deadline) {
+                    PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+                    Thread.sleep(10)
+                }
+                assertTrue(File(directory, "entered").exists())
+                assertFalse(manager.canDecide(entry))
+                assertFalse(reject(entry))
+                assertTrue(refresh(entry) is RefreshResult.Refused)
+                assertTrue(manager.isPending(entry))
+            } finally {
+                File(directory, "release").createNewFile()
+            }
+        }
+        assertEquals(StageResult.SUCCESS, result)
+        assertEquals("AI", git("show", ":a.txt"))
+        assertEquals("AI", File(directory, "a.txt").readText())
+    }
+
+    fun testConcurrentSiblingAcceptReconcilesLatestPage() = checkSiblingAccept(false)
+
+    fun testClosedBatchIgnoresSiblingAccept() = checkSiblingAccept(true)
+
+    private fun checkSiblingAccept(close: Boolean) {
+        git("init")
+        project.replaceService(SessionManager::class.java, manager, testRootDisposable)
+        val entries = listOf("a.txt", "b.txt").map {
+            createFile(it, "AI")
+            pending(it, "modified")
+        }
+        val viewer = object : DiffViewerService(project) {
+            lateinit var displayed: DiffReviewBatch
+            override fun showChain(batch: DiffReviewBatch, chain: SimpleDiffRequestChain) {
+                displayed = batch
+                batch.requests(project)[chain.index].onAssigned(true)
+            }
+        }
+        project.replaceService(DiffViewerService::class.java, viewer, testRootDisposable)
+        viewer.showMultiFileDiff(entries)
+        val batch = viewer.displayed
+        val requests = batch.requests(project)
+        val first = viewer.afterDecision(batch, entries[0])
+        requests[0].onAssigned(false)
+        requests[1].onAssigned(true)
+        val second = viewer.afterDecision(batch, entries[1])
+        if (close) requests[1].onAssigned(false)
+        assertTrue(accept(entries[0]))
+        first()
+        if (close) {
+            assertFalse(viewer.isActive(batch))
+            assertEquals(2, batch.requests(project).size)
+            return
+        }
+        assertEquals(1, batch.requests(project).size)
+        assertTrue(accept(entries[1]))
+        second()
+        assertFalse(viewer.isActive(batch))
     }
 
     fun testEditDuringIndexScan() {

@@ -620,13 +620,12 @@ class OpenCodeService internal constructor(
                 if (!connections.valid(context)) return@worker
                 executable to executable?.let { adapters.discover(it) }
             } catch (error: Exception) {
-                if (!recovering) connections.discoveryFailed(context)
+                connections.discoveryFailed(context, lastStream)
                 throw error
             }
             connections.ui(context) {
                 if (binary == null || endpoint == null) {
-                    if (recovering) return@ui
-                    connections.discoveryFailed(context)
+                    if (!connections.discoveryFailed(context, lastStream) || recovering) return@ui
                     val message = if (binary == null) "OpenCode CLI not found." else "OpenCode service unavailable."
                     Messages.showErrorDialog(project, message, "OpenCode")
                     return@ui

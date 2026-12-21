@@ -27,6 +27,7 @@ import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileEvent
 import com.intellij.openapi.vfs.VirtualFileListener
 import com.intellij.openapi.vfs.VirtualFileMoveEvent
+import com.intellij.openapi.vfs.VirtualFilePropertyEvent
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.psi.ExternalChangeAction
 import com.intellij.util.concurrency.AppExecutorUtil
@@ -43,7 +44,10 @@ import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFileAttributeView
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicInteger
 
 internal sealed interface RefreshResult {
@@ -105,29 +109,53 @@ open class SessionManager(private val project: Project) : Disposable {
     // Guarded by scopeLock. Invalidate when a new recipient can need the same notification.
     private var lastRecordedPath: String? = null
 
-    // A deletion invalidates creation evidence for every turn already started, even when
+    // A deletion or relocation invalidates creation evidence for every turn already started, even when
     // another session starts before the old diff arrives. Guarded by scopeLock.
     private val deletedThroughTurn = LinkedHashMap<String, Int>()
     private var evictedThroughTurn = 0
+    private var cacheEpoch = 0L
+
+    private fun evidenceKey(path: String) = if (PathUtil.isWindows()) path.lowercase() else path
 
     private fun creationRevoked(path: String, turn: Int): Boolean = synchronized(scopeLock) {
-        turn <= evictedThroughTurn || turn <= (deletedThroughTurn[path] ?: 0)
+        if (turn <= evictedThroughTurn) return true
+        if (deletedThroughTurn.isEmpty()) return false
+        val absolute = absolutePathOf(path) ?: return true
+        generateSequence(File(evidenceKey(absolute))) { it.parentFile }.any {
+            turn <= (deletedThroughTurn[it.invariantSeparatorsPath] ?: 0)
+        }
     }
 
-    // Guarded by scopeLock. Published reviews survive a disconnect, unlike execution evidence.
-    private fun revokePublishedCreation(path: String): Boolean {
-        if (pendingDiffs[path]?.isNewFile != true) return false
-        pendingDiffs.remove(path)
-        return true
-    }
-
-    private fun revokeCreation(path: String) = synchronized(scopeLock) {
-        latestExecution.values.forEach { it.created.remove(path) }
-        revokePublishedCreation(path)
+    // Guarded by scopeLock. Never enumerate the disk or VFS children of a removed directory.
+    private fun revokeCreation(absolute: String, path: String, directory: Boolean, publishedOnly: Boolean) {
+        val scan = directory || PathUtil.isWindows()
+        val base = currentBasePath()
+        val coversBase = directory && base != null && PathUtil.isUnderVfsRoot(absolute, base)
+        val ignoreCase = PathUtil.isWindows()
+        val prefix = "$path/"
+        fun affected(key: String): Boolean {
+            if (coversBase && !File(key).isAbsolute) return true
+            return key.equals(path, ignoreCase) || (directory && key.startsWith(prefix, ignoreCase))
+        }
+        if (scan) {
+            pendingDiffs.entries.removeIf { it.value.isNewFile && affected(it.key) }
+        } else if (pendingDiffs[path]?.isNewFile == true) {
+            pendingDiffs.remove(path)
+        }
+        if (publishedOnly) return
+        cacheEpoch++
+        if (scan) lastKnownFileStates.invalidateMatching(::affected)
+        else lastKnownFileStates.update(path, FileState.Unknown)
+        fun invalidate(paths: MutableSet<String>) {
+            if (scan) paths.removeIf(::affected) else paths.remove(path)
+        }
+        latestExecution.values.forEach { invalidate(it.created) }
+        turns.values.forEach { invalidate(it.aiCreatedFiles) }
         val turn = turnCounter.get()
-        if (turn == 0) return@synchronized
-        deletedThroughTurn.remove(path)
-        deletedThroughTurn[path] = turn
+        if (turn == 0) return
+        val key = evidenceKey(absolute)
+        deletedThroughTurn.remove(key)
+        deletedThroughTurn[key] = turn
         // Bound retained paths. Older in-flight turns lose deletion privileges on eviction.
         if (deletedThroughTurn.size > 4096) {
             val oldest = deletedThroughTurn.entries.first()
@@ -311,7 +339,23 @@ open class SessionManager(private val project: Project) : Disposable {
         override fun beforeContentsChange(event: VirtualFileEvent) = record(event, Change.BEFORE)
         override fun fileDeleted(event: VirtualFileEvent) = record(event, Change.DELETE)
         override fun contentsChanged(event: VirtualFileEvent) = record(event, Change.WRITE)
-        override fun fileMoved(event: VirtualFileMoveEvent) = record(event, Change.WRITE)
+        override fun fileMoved(event: VirtualFileMoveEvent) {
+            relocate(event.file, event.oldParent, event.file.name)
+        }
+
+        override fun propertyChanged(event: VirtualFilePropertyEvent) {
+            if (event.propertyName != VirtualFile.PROP_NAME) return
+            relocate(event.file, event.parent ?: return, event.oldValue as? String ?: return)
+        }
+
+        private fun relocate(file: VirtualFile, parent: VirtualFile, oldName: String) {
+            val version = scopeVersion.get()
+            val generation = turnVersion.get()
+            val old = PathUtil.resolveLiteralPath(parent.path, oldName) ?: return
+            val removed = applyChange(file, Change.DELETE, version = version, generation = generation, location = old)
+            val moved = applyChange(file, Change.DELETE, version = version, generation = generation)
+            vfsCounters.record(removed || moved)
+        }
 
         private fun record(event: VirtualFileEvent, change: Change) {
             vfsCounters.record(applyChange(event.file, change, change == Change.CREATE && event.isFromRefresh))
@@ -319,13 +363,15 @@ open class SessionManager(private val project: Project) : Disposable {
     }
 
     /** Only lexical VFS checks here. Never resolve aliases, read text or acquire a read action under scopeLock. */
-    private fun applyChange(file: VirtualFile, change: Change, refreshed: Boolean = false): Boolean {
-        val version = scopeVersion.get()
-        val generation = turnVersion.get()
+    private fun applyChange(
+        file: VirtualFile, change: Change, refreshed: Boolean = false,
+        version: Int = scopeVersion.get(), generation: Int = turnVersion.get(), location: String? = null
+    ): Boolean {
         if (change != Change.DELETE && !file.isValid) return false
-        val absolute = PathUtil.toSystemIndependentPath(file.path)
+        val absolute = location ?: PathUtil.toSystemIndependentPath(file.path)
+        val directory = file.isDirectory
         val gitMetadata = "/.git/" in absolute
-        if (!gitMetadata && change != Change.DELETE && file.isDirectory) return false
+        if (!gitMetadata && change != Change.DELETE && directory) return false
         val base = currentBasePath()
         val path = PathUtil.relativizeToProject(base, absolute)
         // These trees cannot produce snapshots. Keep Git markers, deletion vetoes and user edits independent.
@@ -338,18 +384,19 @@ open class SessionManager(private val project: Project) : Disposable {
             if (version != scopeVersion.get()) return false
             if (generation != turnVersion.get()) {
                 // Revoke only the retained review. Never replay an old callback into a new turn.
-                return change == Change.DELETE && revokePublishedCreation(path)
+                if (change != Change.DELETE) return false
+                revokeCreation(absolute, path, directory, publishedOnly = true)
+                return true
             }
             val verdict = changeScope.classifyOwnedVfsPath(absolute)
             if (verdict == ChangeScope.Verdict.IGNORE_METADATA) return false
-            if (change == Change.DELETE) revokeCreation(path)
+            if (change == Change.DELETE) revokeCreation(absolute, path, directory, publishedOnly = false)
             if (verdict == ChangeScope.Verdict.IGNORE_GIT_OPERATION) {
                 pendingDiffs.remove(path)
                 lastKnownFileStates.update(path, FileState.Unknown)
                 if (change != Change.USER_EDIT) return true
-            } else if (change == Change.DELETE) {
-                lastKnownFileStates.update(path, FileState.Absent)
             }
+            if (directory) return true
             when (change) {
                 Change.USER_EDIT -> {
                     // Late steps may claim any path, even during another session's execution.
@@ -794,9 +841,11 @@ open class SessionManager(private val project: Project) : Disposable {
             }
             val absolute = absolutePathOf(rawPath) ?: return@forEach
             val path = PathUtil.relativizeToProject(currentBasePath(), absolute)
+            val epoch = synchronized(scopeLock) { cacheEpoch }
             val state = readSnapshot(absolute)
             synchronized(scopeLock) {
                 if (!isCurrentScope(version) || generation != turnVersion.get()) return
+                if (epoch != cacheEpoch) return@forEach
                 if (snapshot != null && (!isCurrentTurn(snapshot) || snapshot.turnNumber <= expiredThrough ||
                         (fileClaims[path] ?: 0) > snapshot.turnNumber)) return@forEach
                 lastKnownFileStates.update(path, state)
@@ -814,6 +863,44 @@ open class SessionManager(private val project: Project) : Disposable {
     }
 
     // ==================== Accept/Reject Operations ====================
+
+    private val decisions = Collections.newSetFromMap(IdentityHashMap<DiffEntry, Boolean>())
+
+    internal fun canDecide(entry: DiffEntry) = synchronized(scopeLock) {
+        isPending(entry) && entry.canApply && entry !in decisions
+    }
+
+    // Reserve synchronously, including time spent queued. No lock spans Git, disk or EDT work.
+    private fun <T> decide(
+        entry: DiffEntry, failed: T, work: (String?, Int) -> T, complete: (T, Int) -> Unit
+    ) {
+        val app = ApplicationManager.getApplication()
+        val (base, version) = synchronized(scopeLock) {
+            if (!canDecide(entry)) {
+                app.invokeLater { complete(failed, reviewScope) }
+                return
+            }
+            val context = currentBasePath() to reviewScope
+            decisions.add(entry)
+            context
+        }
+        fun release() = synchronized(scopeLock) { decisions.remove(entry) }
+        try {
+            AppExecutorUtil.getAppExecutorService().execute {
+                val result = try {
+                    work(base, version)
+                } catch (_: Exception) {
+                    failed
+                } finally {
+                    release()
+                }
+                app.invokeLater { complete(result, version) }
+            }
+        } catch (_: RejectedExecutionException) {
+            release()
+            app.invokeLater { complete(failed, version) }
+        }
+    }
 
     /**
      * Accept a diff: stage the file via Git.
@@ -836,34 +923,23 @@ open class SessionManager(private val project: Project) : Disposable {
             complete(result)
         }
         val app = ApplicationManager.getApplication()
-        val (basePath, version) = synchronized(scopeLock) {
-            val pending = isPending(entry)
-            if (!pending || !entry.canApply) {
-                val result = if (pending) StageResult.UNSAFE else StageResult.EXPIRED
-                app.invokeLater { finish(result) }
-                return
-            }
-            currentBasePath() to scopeVersion.get()
+        if (!entry.canApply) {
+            app.invokeLater { finish(if (isPending(entry)) StageResult.UNSAFE else StageResult.EXPIRED) }
+            return
         }
-
-        fun current() = !project.isDisposed && isCurrentScope(version) && isPending(entry)
-        AppExecutorUtil.getAppExecutorService().submit {
-            val result = try {
-                if (current()) stageChecked(entry, basePath, ::current) else StageResult.EXPIRED
-            } catch (_: Exception) {
-                StageResult.UNKNOWN
-            }
-            val outcome = synchronized(scopeLock) {
+        decide(entry, StageResult.UNKNOWN, { basePath, version ->
+            fun current() = !project.isDisposed && isCurrentScope(version) && isPending(entry)
+            val result = if (current()) stageChecked(entry, basePath, ::current) else StageResult.EXPIRED
+            synchronized(scopeLock) {
                 if (!current()) StageResult.EXPIRED else {
                     if (result == StageResult.SUCCESS) pendingDiffs.remove(entry.file, entry)
                     result
                 }
             }
-            app.invokeLater {
-                val valid = !project.isDisposed && isCurrentScope(version) &&
-                    (outcome == StageResult.SUCCESS || isPending(entry))
-                finish(if (valid) outcome else StageResult.EXPIRED)
-            }
+        }) { outcome, version ->
+            val valid = !project.isDisposed && isCurrentScope(version) &&
+                (outcome == StageResult.SUCCESS || isPending(entry))
+            finish(if (valid) outcome else StageResult.EXPIRED)
         }
     }
 
@@ -901,7 +977,12 @@ open class SessionManager(private val project: Project) : Disposable {
 
     internal fun refreshDiff(entry: DiffEntry, active: () -> Boolean, complete: (RefreshResult) -> Unit) {
         val (base, version) = synchronized(scopeLock) { currentBasePath() to reviewScope }
-        fun current() = !project.isDisposed && isCurrentScope(version) && isPending(entry)
+        fun current() = !project.isDisposed && isCurrentScope(version) && isPending(entry) &&
+            synchronized(scopeLock) { entry !in decisions }
+        if (!current()) {
+            ApplicationManager.getApplication().invokeLater { complete(RefreshResult.Refused(StageResult.EXPIRED)) }
+            return
+        }
         AppExecutorUtil.getAppExecutorService().submit {
             val snapshot = try {
                 if (current() && entry.canApply && FileSnapshotStore.validText(entry.beforeContent)) {
@@ -1049,9 +1130,8 @@ open class SessionManager(private val project: Project) : Disposable {
             app.invokeLater { finish(false) }
             return
         }
-        val (base, version) = synchronized(scopeLock) { currentBasePath() to scopeVersion.get() }
-        AppExecutorUtil.getAppExecutorService().submit {
-            val success = try {
+        decide(entry, false, { base, version ->
+            try {
                 val absolute = PathUtil.resolveLiteralPath(base, entry.file)
                 val target = absolute?.let { PathUtil.checkedPath(workspaceRoots(), it) }
                 target != null && rejectChecked(entry, version, absolute, target)
@@ -1059,11 +1139,10 @@ open class SessionManager(private val project: Project) : Disposable {
                 logger.warn("[SessionManager] Reject failed: ${entry.file}", e)
                 false
             }
-            app.invokeLater {
-                val current = success && isCurrentScope(version) && !project.isDisposed
-                if (current) createSystemLabel("OpenCode Rejected: ${entry.file}")
-                finish(current)
-            }
+        }) { success, version ->
+            val current = success && isCurrentScope(version) && !project.isDisposed
+            if (current) createSystemLabel("OpenCode Rejected: ${entry.file}")
+            finish(current)
         }
     }
 
