@@ -28,7 +28,9 @@ data class DiffEntry(
     val isCreatedExplicitly: Boolean = false,
     val resolvedAfter: String = "",
     /** Identifies the working-directory scope that produced this snapshot. */
-    val scopeVersion: Int? = null
+    val scopeVersion: Int? = null,
+    /** Includes later changes that must never be rolled back by Reject. */
+    val refreshed: Boolean = false
 ) {
     /** Only a confirmed addition can be deleted. Even an empty original is a modification. */
     val isNewFile: Boolean get() = isCreatedExplicitly && diff.newFile && resolvedBefore == ""

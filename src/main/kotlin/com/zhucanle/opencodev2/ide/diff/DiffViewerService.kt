@@ -59,9 +59,29 @@ open class DiffViewerService(private val project: Project) : Disposable {
     }
 
     internal fun advance(batch: DiffReviewBatch, index: Int) {
-        if (activeBatch?.get() !== batch) return
+        if (!isActive(batch)) return
         batch.remaining(project.service<SessionManager>())
         showBatch(batch, index)
+    }
+
+    internal fun isActive(batch: DiffReviewBatch): Boolean {
+        if (project.isDisposed || activeBatch?.get() !== batch) return false
+        val opened = lastOpenedDiffFile ?: return true
+        val file = opened.get() ?: return false
+        return file.isValid && FileEditorManager.getInstance(project).isFileOpen(file)
+    }
+
+    internal fun reviewGuard(batch: DiffReviewBatch, entry: DiffEntry): () -> Boolean {
+        val generation = reviewGeneration.get()
+        return { generation == reviewGeneration.get() && isActive(batch) && batch.indexOf(entry) >= 0 }
+    }
+
+    internal fun replace(batch: DiffReviewBatch, old: DiffEntry, next: DiffEntry) {
+        val manager = project.service<SessionManager>()
+        if (!isActive(batch) || !manager.isPending(next) || !batch.replace(old, next)) return
+        batch.remaining(manager)
+        val index = batch.indexOf(next)
+        if (index >= 0) showBatch(batch, index)
     }
 
     private fun showBatch(batch: DiffReviewBatch, index: Int) {
@@ -99,7 +119,7 @@ open class DiffViewerService(private val project: Project) : Disposable {
     private fun closeLastOpenedDiff() {
         lastOpenedDiffFile?.get()?.takeIf { it.isValid }?.let { file ->
             ApplicationManager.getApplication().invokeLater {
-                FileEditorManager.getInstance(project).closeFile(file)
+                if (!project.isDisposed) FileEditorManager.getInstance(project).closeFile(file)
             }
         }
         lastOpenedDiffFile = null

@@ -16,6 +16,16 @@ internal class DiffReviewBatch(entries: List<DiffEntry>) {
     private val entries = entries.toMutableList()
     private val cache = IdentityHashMap<DiffEntry, SimpleDiffRequest>()
 
+    fun indexOf(entry: DiffEntry) = entries.indexOfFirst { it === entry }
+
+    fun replace(old: DiffEntry, next: DiffEntry): Boolean {
+        val index = indexOf(old)
+        if (index < 0 || old.file != next.file || old.scopeVersion != next.scopeVersion) return false
+        entries[index] = next
+        cache.remove(old)
+        return true
+    }
+
     fun remaining(manager: SessionManager): List<DiffEntry> {
         entries.removeAll {
             if (manager.isPending(it)) return@removeAll false
@@ -34,7 +44,11 @@ internal class DiffReviewBatch(entries: List<DiffEntry>) {
                 factory.create(project, entry.beforeContent, fileType),
                 factory.create(project, entry.resolvedAfter, fileType),
                 "Original",
-                if (entry.hasUserEdits) "Modified (OpenCode + User)" else "Modified (OpenCode)"
+                when {
+                    entry.refreshed -> "Modified (includes subsequent changes; Accept to stage)"
+                    entry.hasUserEdits -> "Modified (OpenCode + User)"
+                    else -> "Modified (OpenCode)"
+                }
             )
             request.putUserData(DiffUserDataKeys.CONTEXT_ACTIONS, listOf(
                 AcceptFromDiffEditorAction(entry, this),

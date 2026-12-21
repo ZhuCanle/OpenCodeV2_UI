@@ -34,6 +34,7 @@ import org.jetbrains.annotations.VisibleForTesting
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
@@ -43,6 +44,12 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFileAttributeView
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+
+internal sealed interface RefreshResult {
+    data class Replaced(val entry: DiffEntry) : RefreshResult
+    data object NoChange : RefreshResult
+    data class Refused(val reason: StageResult) : RefreshResult
+}
 
 /**
  * Manages the diff state for a single AI "turn" (busy -> idle cycle).
@@ -805,6 +812,11 @@ open class SessionManager(private val project: Project) : Disposable {
      * Accept a diff: stage the file via Git.
      */
     fun acceptDiff(entry: DiffEntry, onComplete: ((Boolean) -> Unit)? = null) {
+        // Only the explicit editor action may stage a refreshed snapshot, never a bulk caller.
+        if (entry.refreshed) {
+            ApplicationManager.getApplication().invokeLater { onComplete?.invoke(false) }
+            return
+        }
         acceptWithResult(entry) { onComplete?.invoke(it == StageResult.SUCCESS) }
     }
 
@@ -843,6 +855,83 @@ open class SessionManager(private val project: Project) : Disposable {
 
     internal open fun readStageSnapshot(target: File): FileState = FileSnapshotStore.read(target)
 
+    internal fun resolveReviewFile(entry: DiffEntry, complete: (VirtualFile?) -> Unit) {
+        val (base, version) = synchronized(scopeLock) { currentBasePath() to reviewScope }
+        fun current() = !project.isDisposed && isCurrentScope(version) && isPending(entry)
+        AppExecutorUtil.getAppExecutorService().submit {
+            val absolute = PathUtil.resolveLiteralPath(base, entry.file)
+            val file = try {
+                if (absolute != null && current()) findReviewFile(absolute) else null
+            } catch (_: Exception) {
+                null
+            }
+            ApplicationManager.getApplication().invokeLater {
+                complete(file?.takeIf { current() && it.isValid && !it.isDirectory && it.path == absolute })
+            }
+        }
+    }
+
+    private fun findReviewFile(absolute: String): VirtualFile? {
+        if (!changeScope.isOwned(absolute)) return null
+        val target = PathUtil.checkedPath(workspaceRoots(), absolute) ?: return null
+        if (!Files.isRegularFile(target, NOFOLLOW_LINKS)) return null
+        val fs = LocalFileSystem.getInstance()
+        val file = fs.findFileByPath(absolute) ?: fs.refreshAndFindFileByPath(absolute)
+        return file?.takeIf {
+            PathUtil.checkedPath(workspaceRoots(), absolute) == target && Files.isRegularFile(target, NOFOLLOW_LINKS)
+        }
+    }
+
+    internal fun refreshDiff(entry: DiffEntry, complete: (RefreshResult) -> Unit) =
+        refreshDiff(entry, { true }, complete)
+
+    internal fun refreshDiff(entry: DiffEntry, active: () -> Boolean, complete: (RefreshResult) -> Unit) {
+        val (base, version) = synchronized(scopeLock) { currentBasePath() to reviewScope }
+        fun current() = !project.isDisposed && isCurrentScope(version) && isPending(entry)
+        AppExecutorUtil.getAppExecutorService().submit {
+            val snapshot = try {
+                if (current() && entry.canApply && FileSnapshotStore.validText(entry.beforeContent)) {
+                    val absolute = PathUtil.resolveLiteralPath(base, entry.file)
+                    val target = absolute?.let { PathUtil.checkedPath(workspaceRoots(), it) }
+                    if (target != null && changeScope.isOwned(absolute)) readChecked(absolute, target) else null
+                } else null
+            } catch (_: Exception) {
+                null
+            }
+            val result = when {
+                snapshot == null -> RefreshResult.Refused(StageResult.UNSAFE)
+                snapshot.status != StageResult.SUCCESS -> RefreshResult.Refused(snapshot.status)
+                else -> refreshedReview(entry, snapshot.state)
+            }
+            ApplicationManager.getApplication().invokeLater {
+                val expired = RefreshResult.Refused(StageResult.EXPIRED)
+                if (!current() || !active()) return@invokeLater complete(expired)
+                if (result is RefreshResult.Refused || snapshot == null) return@invokeLater complete(result)
+                val status = documentStatus(snapshot.paths, snapshot.documents)
+                if (status != StageResult.SUCCESS) return@invokeLater complete(RefreshResult.Refused(status))
+                val published = synchronized(scopeLock) {
+                    if (!current()) return@synchronized expired
+                    if (result is RefreshResult.Replaced) pendingDiffs[entry.file] = result.entry
+                    else pendingDiffs.remove(entry.file)
+                    result
+                }
+                complete(published)
+            }
+        }
+    }
+
+    private fun refreshedReview(entry: DiffEntry, state: FileState): RefreshResult {
+        val baseline = if (entry.isNewFile) FileState.Absent else FileState.Text(entry.beforeContent)
+        if (state == baseline) return RefreshResult.NoChange
+        // A missing modification or a recreated deletion is not evidence of an agent deletion or edit.
+        if (state !is FileState.Text || entry.diff.deleted) return RefreshResult.Refused(StageResult.UNSAFE)
+        return RefreshResult.Replaced(entry.copy(
+            diff = FileDiff(entry.file, "", 0, 0, if (entry.isNewFile) "added" else "modified"),
+            resolvedAfter = state.content,
+            refreshed = true
+        ))
+    }
+
     private data class StageDocument(
         val file: VirtualFile?,
         val fileStamp: Long?,
@@ -864,6 +953,54 @@ open class SessionManager(private val project: Project) : Disposable {
         }
     }
 
+    private data class CheckedSnapshot(
+        val status: StageResult,
+        val state: FileState = FileState.Unknown,
+        val paths: List<String> = emptyList(),
+        val documents: List<StageDocument> = emptyList()
+    )
+
+    private fun documentStatus(paths: List<String>, before: List<StageDocument>): StageResult {
+        val after = stageDocuments(paths)
+        return when {
+            after.any { it.unsaved } -> StageResult.UNSAVED
+            before != after -> StageResult.CHANGED
+            else -> StageResult.SUCCESS
+        }
+    }
+
+    private fun readChecked(absolute: String, target: Path): CheckedSnapshot {
+        val file = target.toFile()
+        val paths = listOf(absolute, file.invariantSeparatorsPath).distinct()
+        // A save during the unlocked disk read can leave a clean document and stale bytes.
+        val before = stageDocuments(paths)
+        if (before.any { it.unsaved }) return CheckedSnapshot(StageResult.UNSAVED)
+        val attributes = fileAttributes(target)
+        val actual = readStageSnapshot(file)
+        if (actual == FileState.Unknown || PathUtil.checkedPath(workspaceRoots(), absolute) != target) {
+            return CheckedSnapshot(StageResult.UNSAFE)
+        }
+        val latest = fileAttributes(target)
+        val stable = when (actual) {
+            FileState.Absent -> attributes == null && latest == null
+            is FileState.Text -> attributes != null && latest != null && sameFile(attributes, latest)
+            FileState.Unknown -> false
+        }
+        val status = documentStatus(paths, before)
+        if (!stable && status == StageResult.SUCCESS) return CheckedSnapshot(StageResult.CHANGED)
+        return CheckedSnapshot(status, actual, paths, before)
+    }
+
+    private fun fileAttributes(target: Path): BasicFileAttributes? = try {
+        Files.readAttributes(target, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    } catch (_: NoSuchFileException) {
+        null
+    }
+
+    private fun sameFile(before: BasicFileAttributes, now: BasicFileAttributes) =
+        before.isRegularFile && now.isRegularFile && before.fileKey() == now.fileKey() &&
+            before.size() == now.size() && before.lastModifiedTime() == now.lastModifiedTime()
+
     private fun stageChecked(entry: DiffEntry, base: String?, current: () -> Boolean): StageResult {
         val absolute = PathUtil.resolveLiteralPath(base, entry.file) ?: return StageResult.UNSAFE
         val target = PathUtil.checkedPath(workspaceRoots(), absolute) ?: return StageResult.UNSAFE
@@ -871,22 +1008,14 @@ open class SessionManager(private val project: Project) : Disposable {
         val root = generateSequence(file.parentFile) { it.parentFile }.firstOrNull { File(it, ".git").exists() }
             ?: return StageResult.NO_REPOSITORY
         val expected = if (entry.diff.deleted) FileState.Absent else FileState.Text(entry.resolvedAfter)
-        val paths = listOf(absolute, file.invariantSeparatorsPath).distinct()
         val staging = GitStageService {
             if (!current()) return@GitStageService StageResult.EXPIRED
             if (PathUtil.checkedPath(workspaceRoots(), absolute) != target) return@GitStageService StageResult.UNSAFE
-            // A save during the unlocked disk read can leave a clean document and stale bytes.
-            val before = stageDocuments(paths)
-            if (before.any { it.unsaved }) return@GitStageService StageResult.UNSAVED
-            val actual = readStageSnapshot(file)
-            if (actual == FileState.Unknown || PathUtil.checkedPath(workspaceRoots(), absolute) != target) {
-                return@GitStageService StageResult.UNSAFE
-            }
-            val after = stageDocuments(paths)
+            val snapshot = readChecked(absolute, target)
             when {
                 !current() -> StageResult.EXPIRED
-                after.any { it.unsaved } -> StageResult.UNSAVED
-                before != after || actual != expected -> StageResult.CHANGED
+                snapshot.status != StageResult.SUCCESS -> snapshot.status
+                snapshot.state != expected -> StageResult.CHANGED
                 else -> StageResult.SUCCESS
             }
         }
@@ -898,7 +1027,7 @@ open class SessionManager(private val project: Project) : Disposable {
      */
     fun rejectDiff(entry: DiffEntry, onComplete: ((Boolean) -> Unit)? = null) {
         val app = ApplicationManager.getApplication()
-        if (!isPending(entry)) {
+        if (entry.refreshed || !isPending(entry)) {
             app.invokeLater { onComplete?.invoke(false) }
             return
         }
@@ -922,7 +1051,7 @@ open class SessionManager(private val project: Project) : Disposable {
 
     private fun rejectChecked(entry: DiffEntry, version: Int, absolute: String, target: Path): Boolean {
         val path = entry.file
-        if (!entry.canApply || !FileSnapshotStore.validText(entry.beforeContent)) return false
+        if (entry.refreshed || !entry.canApply || !FileSnapshotStore.validText(entry.beforeContent)) return false
         val fs = LocalFileSystem.getInstance()
         val vf = fs.refreshAndFindFileByPath(absolute)
         fun stillCurrent() = !project.isDisposed && isCurrentScope(version) && isPending(entry)
@@ -977,8 +1106,7 @@ open class SessionManager(private val project: Project) : Disposable {
             fun sameTarget(): Boolean {
                 if (PathUtil.checkedPath(workspaceRoots(), absolute) != target) return false
                 val now = Files.readAttributes(target, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
-                return now.isRegularFile && before.fileKey() == now.fileKey() && before.size() == now.size() &&
-                    before.lastModifiedTime() == now.lastModifiedTime()
+                return sameFile(before, now)
             }
 
             fun canMutate(verifyReplacement: (() -> Boolean)? = null): Boolean {

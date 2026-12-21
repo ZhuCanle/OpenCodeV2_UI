@@ -1,35 +1,22 @@
 package com.zhucanle.opencodev2.ide.diff
 
-import com.zhucanle.opencodev2.ide.api.models.DiffEntry
-import com.zhucanle.opencodev2.ide.session.SessionManager
 import com.intellij.icons.AllIcons
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
-import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.service
+import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 
-private fun findEntryIndex(entries: List<DiffEntry>, filePath: String): Int {
-    val idx = entries.indexOfFirst { it.file == filePath }
-    return if (idx >= 0) idx else 0
-}
-
-private fun openNextDiff(
-    project: com.intellij.openapi.project.Project,
-    batch: DiffReviewBatch,
-    previousIndex: Int
-) {
-    ApplicationManager.getApplication().invokeLater {
-        if (project.isDisposed) return@invokeLater
-        project.service<DiffViewerService>().advance(batch, previousIndex)
-    }
-}
+import com.zhucanle.opencodev2.ide.api.models.DiffEntry
+import com.zhucanle.opencodev2.ide.session.RefreshResult
+import com.zhucanle.opencodev2.ide.session.SessionManager
+import com.zhucanle.opencodev2.ide.session.StageResult
 
 internal class AcceptFromDiffEditorAction(
     private val displayedEntry: DiffEntry,
     private val batch: DiffReviewBatch
 ) : AnAction() {
-    private val filePath = displayedEntry.file
     init {
         templatePresentation.text = "Accept"
         templatePresentation.description = "Accept this change (git add)"
@@ -40,29 +27,64 @@ internal class AcceptFromDiffEditorAction(
         val project = e.project ?: return
         val sessionManager = project.service<SessionManager>()
 
-        val before = batch.remaining(sessionManager)
-        val previousIndex = findEntryIndex(before, filePath)
-
         val entry = displayedEntry
-        if (sessionManager.getDiffForFile(filePath) === entry && sessionManager.isCurrentScope(entry.scopeVersion)) {
-            // Use the callback to navigate after accept completes
-            sessionManager.acceptDiff(entry) { success ->
-                if (success) {
-                    openNextDiff(project, batch, previousIndex)
-                } else {
-                    Messages.showWarningDialog(project, "Failed to stage $filePath", "Accept Failed")
+        val viewer = project.service<DiffViewerService>()
+        val active = viewer.reviewGuard(batch, entry)
+        val previousIndex = batch.remaining(sessionManager).indexOfFirst { it === entry }
+        if (!active() || previousIndex < 0) {
+            Messages.showWarningDialog(project, StageResult.EXPIRED.message, "Accept Failed")
+            return
+        }
+        sessionManager.acceptWithResult(entry) { result ->
+            if (!active()) return@acceptWithResult
+            when (result) {
+                StageResult.SUCCESS -> viewer.advance(batch, previousIndex)
+                StageResult.CHANGED -> offerRefresh(project, sessionManager, viewer, active)
+                else -> Messages.showWarningDialog(project, result.message, "Accept Failed")
+            }
+        }
+    }
+
+    private fun offerRefresh(
+        project: Project,
+        manager: SessionManager,
+        viewer: DiffViewerService,
+        active: () -> Boolean
+    ) {
+        val entry = displayedEntry
+        if (!manager.isPending(entry)) return
+        val choice = Messages.showDialog(
+            project, StageResult.CHANGED.message, "File Changed",
+            arrayOf("Refresh Diff", "View File"), 0, Messages.getWarningIcon()
+        )
+        if (!active() || !manager.isPending(entry)) return
+        when (choice) {
+            0 -> manager.refreshDiff(entry, active) { result ->
+                if (!active()) return@refreshDiff
+                when (result) {
+                    is RefreshResult.Replaced -> viewer.replace(batch, entry, result.entry)
+                    RefreshResult.NoChange -> viewer.advance(batch, batch.indexOf(entry))
+                    is RefreshResult.Refused -> Messages.showWarningDialog(
+                        project, result.reason.message, "Cannot Refresh Diff"
+                    )
                 }
             }
-        } else {
-            ApplicationManager.getApplication().invokeLater {
-                Messages.showWarningDialog(project, "This diff is out of date. Review the latest diff before accepting.", "Accept Failed")
+            1 -> manager.resolveReviewFile(entry) { file ->
+                if (!active() || !manager.isPending(entry)) return@resolveReviewFile
+                if (file == null) {
+                    Messages.showWarningDialog(
+                        project, "The file is missing or its path is no longer safe to open.", "Cannot View File"
+                    )
+                } else {
+                    FileEditorManager.getInstance(project).openFile(file, true)
+                }
             }
         }
     }
 
     override fun update(e: AnActionEvent) {
         val project = e.project
-        val enabled = project != null && project.service<SessionManager>().getDiffForFile(filePath) === displayedEntry
+        val enabled = project != null && project.service<SessionManager>().isPending(displayedEntry)
         e.presentation.isEnabled = enabled && displayedEntry.canApply
     }
 }
@@ -83,7 +105,10 @@ internal class RejectFromDiffEditorAction(
 
         val sessionManager = project.service<SessionManager>()
         val entry = displayedEntry
-        if (!sessionManager.isPending(entry)) {
+        if (entry.refreshed) return
+        val viewer = project.service<DiffViewerService>()
+        val active = viewer.reviewGuard(batch, entry)
+        if (!active() || !sessionManager.isPending(entry)) {
             Messages.showWarningDialog(project, "This diff is out of date. Review the latest diff before rejecting.", "Reject Failed")
             return
         }
@@ -115,19 +140,21 @@ internal class RejectFromDiffEditorAction(
             Messages.getQuestionIcon()
         )
 
-        if (confirm != Messages.YES) return
+        if (confirm != Messages.YES || !active()) return
         if (!sessionManager.isPending(entry)) {
             Messages.showWarningDialog(project, "This review has already changed or closed.", "Reject Failed")
             return
         }
 
         val before = batch.remaining(sessionManager)
-        val previousIndex = findEntryIndex(before, filePath)
+        val previousIndex = before.indexOfFirst { it === entry }
+        if (previousIndex < 0) return
 
         // Use the callback to navigate after reject completes (no more ProgressManager race)
         sessionManager.rejectDiff(entry) { success ->
+            if (!active()) return@rejectDiff
             if (success) {
-                openNextDiff(project, batch, previousIndex)
+                viewer.advance(batch, previousIndex)
             } else {
                 Messages.showWarningDialog(project,
                     "Could not restore $filePath. The file may have changed since this diff was captured. " +
@@ -138,7 +165,7 @@ internal class RejectFromDiffEditorAction(
 
     override fun update(e: AnActionEvent) {
         val project = e.project
-        val entry = if (project != null) project.service<SessionManager>().getDiffForFile(filePath) else null
-        e.presentation.isEnabled = entry === displayedEntry && displayedEntry.canApply
+        e.presentation.isEnabled = !displayedEntry.refreshed && displayedEntry.canApply &&
+            project?.service<SessionManager>()?.isPending(displayedEntry) == true
     }
 }

@@ -22,6 +22,7 @@ import com.zhucanle.opencodev2.ide.api.models.SessionExecutionEndedEvent
 import com.zhucanle.opencodev2.ide.api.models.SessionExecutionStartedEvent
 import com.zhucanle.opencodev2.ide.api.models.SessionStepEndedEvent
 import com.zhucanle.opencodev2.ide.diff.DiffViewerService
+import com.zhucanle.opencodev2.ide.diff.DiffReviewBatch
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
@@ -720,6 +721,170 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
 
     private fun stage(entry: DiffEntry): StageResult = awaitResult { manager.acceptWithResult(entry, it) }
 
+    private fun refresh(entry: DiffEntry): RefreshResult = awaitResult { manager.refreshDiff(entry, it) }
+
+    fun testRefreshPreservesBaseline() {
+        git("init")
+        val disk = File(directory, "review.txt").apply { writeText("A") }
+        git("add", disk.name)
+        disk.writeText("B")
+        val old = pending(disk.name, "modified", "A")
+        val sibling = pending(createFile("other.txt", "edit").name, "modified")
+        val batch = DiffReviewBatch(listOf(old, sibling))
+        val requests = batch.requests(project)
+        disk.writeText("C")
+        assertEquals(StageResult.CHANGED, stage(old))
+        val next = (refresh(old) as RefreshResult.Replaced).entry
+        assertFalse(manager.isPending(old))
+        assertTrue(manager.isPending(next))
+        assertTrue(next.refreshed)
+        assertEquals("A", next.resolvedBefore)
+        assertEquals("C", next.resolvedAfter)
+        assertTrue(batch.replace(old, next))
+        val updated = batch.requests(project)
+        assertNotSame(requests.first(), updated.first())
+        assertSame(requests.last(), updated.last())
+        assertTrue(updated.first().contentTitles.last().orEmpty().contains("subsequent changes"))
+        assertFalse(reject(next))
+        assertFalse(accept(next))
+        assertEquals("C", disk.readText())
+        assertEquals("A", git("show", ":review.txt"))
+        assertEquals(StageResult.SUCCESS, stage(next))
+        assertEquals("C", git("show", ":review.txt"))
+        assertEquals(listOf(sibling), batch.remaining(manager))
+    }
+
+    fun testRepeatRefreshAndReturnToBaselineNeverStage() {
+        git("init")
+        val disk = File(directory, "again.txt").apply { writeText("B") }
+        val old = pending(disk.name, "modified", "A")
+        disk.writeText("C")
+        val next = (refresh(old) as RefreshResult.Replaced).entry
+        disk.writeText("D")
+        assertEquals(StageResult.CHANGED, stage(next))
+        val latest = (refresh(next) as RefreshResult.Replaced).entry
+        assertEquals("A", latest.resolvedBefore)
+        assertEquals("D", latest.resolvedAfter)
+        disk.writeText("A")
+        assertEquals(RefreshResult.NoChange, refresh(latest))
+        assertFalse(manager.hasPendingDiffs())
+        assertEquals("", git("ls-files"))
+    }
+
+    fun testRefreshDistinguishesEmptyFromAbsentAndRefusesPreview() {
+        val disk = File(directory, "empty.txt").apply { writeText("text") }
+        val preview = malformedPending(disk.name, "modified", null)
+        assertTrue(refresh(preview) is RefreshResult.Refused)
+        val old = pending(disk.name, "modified", "")
+        assertTrue(disk.delete())
+        assertTrue(refresh(old) is RefreshResult.Refused)
+        assertTrue(manager.isPending(old))
+        disk.writeText("")
+        assertEquals(RefreshResult.NoChange, refresh(old))
+        disk.writeText("created")
+        val added = pending(disk.name, "added")
+        disk.writeText("")
+        val empty = (refresh(added) as RefreshResult.Replaced).entry
+        assertTrue(empty.isNewFile)
+        assertFalse(empty.diff.deleted)
+        assertTrue(disk.delete())
+        assertEquals(RefreshResult.NoChange, refresh(empty))
+    }
+
+    fun testRefreshCannotPublishAfterDocumentSave() = checkRefreshRace { saveUserEdit(it) }
+
+    fun testRefreshCannotPublishAfterExternalDeletion() = checkRefreshRace {
+        assertTrue(File(it.path).delete())
+    }
+
+    fun testRefreshDoesNotTreatRecreationAsAnEdit() {
+        val entry = pending("removed.txt", "deleted", "original")
+        val disk = File(directory, entry.file)
+        disk.writeText("")
+        assertTrue(refresh(entry) is RefreshResult.Refused)
+        assertTrue(manager.isPending(entry))
+        disk.writeText("original")
+        assertEquals(RefreshResult.NoChange, refresh(entry))
+        assertFalse(manager.hasPendingDiffs())
+    }
+
+    fun testViewResolvesOnlyCurrentRegularFileWithoutChangingReview() {
+        val file = createFile("view.txt", "B")
+        val entry = pending(file.name, "modified")
+        fun view() = awaitResult<List<VirtualFile>> { done ->
+            manager.resolveReviewFile(entry) { done(listOfNotNull(it)) }
+        }
+        assertEquals(file, view().single())
+        val disk = File(file.path)
+        assertTrue(disk.delete())
+        assertTrue(view().isEmpty())
+        assertTrue(disk.mkdir())
+        assertTrue(view().isEmpty())
+        assertTrue(manager.isPending(entry))
+        manager.clear()
+        assertTrue(view().isEmpty())
+    }
+
+    fun testSupersededBatchCannotRetireReview() {
+        val disk = File(directory, "batch.txt").apply { writeText("B") }
+        val entry = pending(disk.name, "modified", "A")
+        disk.writeText("A")
+        var active = true
+        val result = awaitResult<RefreshResult> {
+            manager.refreshDiff(entry, { active }, it)
+            active = false
+        }
+        assertEquals(RefreshResult.Refused(StageResult.EXPIRED), result)
+        assertTrue(manager.isPending(entry))
+    }
+
+    fun testUnsavedEditAtPublicationVetoesRefresh() {
+        val file = createFile("publication.txt", "B")
+        val entry = pending(file.name, "modified", "A")
+        runWriteAction { VfsUtil.saveText(file, "C") }
+        val document = checkNotNull(FileDocumentManager.getInstance().getDocument(file))
+        val result = awaitResult<RefreshResult> { done ->
+            manager.refreshDiff(entry, {
+                ApplicationManager.getApplication().assertIsDispatchThread()
+                runWriteAction { document.setText("unsaved") }
+                true
+            }, done)
+        }
+        assertEquals(RefreshResult.Refused(StageResult.UNSAVED), result)
+        assertEquals("unsaved", document.text)
+        assertEquals("C", File(file.path).readText())
+        assertTrue(manager.isPending(entry))
+    }
+
+    fun testRefreshCannotPublishAfterScopeSwitch() = checkRefreshRace { manager.activeBasePath = null }
+
+    fun testRefreshCannotOverwriteEqualReplacement() = checkRefreshRace {
+        malformedPending(it.name, "modified", "original", "B")
+    }
+
+    private fun checkRefreshRace(interrupt: (VirtualFile) -> Unit) {
+        val file = createFile("race.txt", "B")
+        val app = ApplicationManager.getApplication()
+        var interrupted = false
+        Disposer.dispose(manager)
+        manager = object : SessionManager(project) {
+            override fun readStageSnapshot(target: File): FileState {
+                check(!app.isDispatchThread && !app.isReadAccessAllowed)
+                return super.readStageSnapshot(target).also {
+                    app.invokeAndWait {
+                        interrupt(file)
+                        interrupted = true
+                    }
+                }
+            }
+        }.apply { activeBasePath = directory.path }
+        val old = malformedPending(file.name, "modified", "original", "B")
+        runWriteAction { VfsUtil.saveText(file, "C") }
+        assertTrue(refresh(old) is RefreshResult.Refused)
+        assertTrue(interrupted)
+        assertFalse(manager.getDiffForFile(file.name)?.refreshed == true)
+    }
+
     private fun <T : Any> awaitResult(start: ((T) -> Unit) -> Unit): T {
         var accepted: T? = null
         start {
@@ -790,6 +955,7 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         val document = checkNotNull(FileDocumentManager.getInstance().getDocument(file))
         runWriteAction { document.setText("unsaved edit") }
         assertEquals(StageResult.UNSAVED, stage(entry))
+        assertEquals(RefreshResult.Refused(StageResult.UNSAVED), refresh(entry))
         assertEquals("unsaved edit", document.text)
         assertEquals("AI edit", File(file.path).readText())
         assertEquals("", git("ls-files"))

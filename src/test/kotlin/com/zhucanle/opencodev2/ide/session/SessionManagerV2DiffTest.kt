@@ -9,6 +9,7 @@ import java.lang.reflect.Proxy
 import java.nio.file.Files
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -171,6 +172,8 @@ class SessionManagerV2DiffTest {
         val a = record("a.kt")
         val b = record("b.kt")
         val batch = DiffReviewBatch(listOf(a, b))
+        assertFalse(batch.replace(a.copy(), a.copy(refreshed = true)))
+        assertSame(a, batch.remaining(sm).first())
         assertEquals(listOf(a, b), batch.remaining(sm))
         writeDisk("a.kt", "newer turn")
         record("a.kt")
