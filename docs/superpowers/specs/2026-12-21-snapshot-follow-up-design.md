@@ -31,6 +31,12 @@ identifiable. Keep literal scoped Git operations; capture bounded subprocess
 diagnostics without blocking pipes. Use safe categories and remediation in
 English, never surface raw command output in diagnostics.
 
+Builder choice: retain the existing final disk comparison immediately before
+literal `git add`, including for refreshed entries. Test changes during index
+inspection. This is not an atomic filesystem/index transaction; an external
+writer can still race the Git read. Do not bypass Git filters or rewrite the
+index directly to close that window.
+
 ## Terminal and performance
 
 New plugin terminals follow IDEA's actual preference including its implicit
