@@ -81,6 +81,9 @@ internal class DiagnosticsSnapshot(
         appendLine("CLI version: ${validatedVersion(connection.version) ?: UNAVAILABLE}")
         appendLine("Configured engine: ${configured.name}")
         appendLine("Actual engine: ${terminal?.actual?.name ?: UNAVAILABLE}")
+        if (terminal?.actual == TerminalEngineChoice.REWORKED) {
+            appendLine("OpenCode file links: unavailable")
+        }
         appendLine("Fallback: ${terminal?.let { it.fallback?.name ?: "none" } ?: UNAVAILABLE}")
         appendLine("Connection: ${connection.state.name}")
         appendLine("SSE: ${connection.stream.name}")

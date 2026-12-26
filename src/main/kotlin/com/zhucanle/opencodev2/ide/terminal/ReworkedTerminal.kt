@@ -1,5 +1,6 @@
 package com.zhucanle.opencodev2.ide.terminal
 
+import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.ui.content.Content
@@ -62,12 +63,17 @@ internal class ReworkedTerminal private constructor(
         fun open(project: Project, wd: String, title: String): ReworkedTerminal {
             val tabs = instance.invoke(null, project)
             val named = name.invoke(directory.invoke(newTab.invoke(tabs), wd), title)
+            val existingEditors = EditorFactory.getInstance().allEditors.toSet()
             val tab = create.invoke(defer.invoke(focus.invoke(named, false), true))
             var attached = true
             try {
                 val ui = content.invoke(tab) as Content
                 val terminal = view.invoke(tab)
                 val backend = ReworkedTerminal(this, ui, terminal, ui.component, preferred.invoke(terminal) as JComponent)
+                // The alternate buffer editor is detached until a full-screen program starts.
+                for (editor in EditorFactory.getInstance().allEditors) {
+                    if (editor !in existingEditors) TerminalComposition.install(editor, backend.component, ui)
+                }
                 detach.invoke(tabs, tab)
                 attached = false
                 return backend
