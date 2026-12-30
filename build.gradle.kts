@@ -8,7 +8,7 @@ plugins {
 }
 
 group = "ai.opencode"
-version = "1.4.0-SNAPSHOT"
+version = "1.4.0"
 
 repositories {
     mavenCentral()
@@ -54,8 +54,11 @@ intellijPlatform {
         }
 
         changeNotes = """
-            <h2>1.4.0-SNAPSHOT</h2>
+            <h2>1.4.0</h2>
             <ul>
+                <li>Keep pending changes and the selected file across turns in the same open review.</li>
+                <li>Load multi-file diffs on demand and batch Git tree lookups after checkout.</li>
+                <li>Stabilize input method composition in the Reworked terminal.</li>
                 <li>Protect user edits during diff review, file restoration, and Git staging.</li>
                 <li>Improve Windows shell support, remote path mapping, and connection recovery.</li>
                 <li>Improve split editor handling and follow the IDE terminal preference with Classic fallback.</li>
