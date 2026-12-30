@@ -140,9 +140,15 @@ open class SessionManager(private val project: Project) : Disposable {
             if (coversBase && !File(key).isAbsolute) return true
             return key.equals(path, ignoreCase) || (directory && key.startsWith(prefix, ignoreCase))
         }
+        fun revoke(entry: DiffEntry): Boolean {
+            if (!entry.isNewFile) return false
+            // Retain evidence only to cancel a matching deletion, never to authorize a later Reject.
+            if (!publishedOnly) entry.sessionId?.let { latestExecution[it]?.removedAdditions?.put(entry.file, entry) }
+            return true
+        }
         if (scan) {
-            pendingDiffs.entries.removeIf { it.value.isNewFile && affected(it.key) }
-        } else if (pendingDiffs[path]?.isNewFile == true) {
+            pendingDiffs.entries.removeIf { affected(it.key) && revoke(it.value) }
+        } else if (pendingDiffs[path]?.let(::revoke) == true) {
             pendingDiffs.remove(path)
         }
         if (publishedOnly) return
@@ -194,6 +200,7 @@ open class SessionManager(private val project: Project) : Disposable {
     private class ReviewExecution(val number: Int) {
         val userEdits = mutableSetOf<String>()
         val published = mutableMapOf<String, DiffEntry>()
+        val removedAdditions = mutableMapOf<String, DiffEntry>()
         val claims = mutableSetOf<String>()
         val changed = mutableSetOf<String>()
         val created = mutableSetOf<String>()
@@ -639,11 +646,16 @@ open class SessionManager(private val project: Project) : Disposable {
         val created = snapshot.aiCreatedFiles.toMutableSet()
         val checkoutAbsent = mutableSetOf<String>()
         val adjusted = serverDiffs.associateBy { it.file }.toMutableMap()
-        for (path in candidates) {
-            val absolute = absolutePathOf(path) ?: continue
+        val paths = candidates.associateWith { absolutePathOf(it) }
+        val absolutePaths = paths.values.filterNotNull()
+        val readTarget = baseline.treeReader(checkout.revision, absolutePaths)
+        val readOriginal = if (checkout.revision == baseline.revision) null
+            else baseline.treeReader(baseline.revision, absolutePaths)
+        for ((path, absolute) in paths) {
+            if (absolute == null) continue
             if (!PathUtil.isUnder(baseline.root, absolute)) continue
-            val target = baseline.readFile(checkout.revision, absolute)
-            val original = baseline.readFile(baseline.revision, absolute)
+            val target = readTarget(absolute)
+            val original = if (readOriginal == null || target == null) target else readOriginal(absolute)
             if (target == null || original == null) {
                 claims.remove(path)
                 adjusted.remove(path)
@@ -708,7 +720,7 @@ open class SessionManager(private val project: Project) : Disposable {
             aiCreatedFiles = created
         )
         if (baseline.latestCheckout() != checkout || !isCurrentTurn(snapshot)) return emptyList()
-        val entries = processDiffs(adjusted.values.toList(), rebased, checkoutAbsent)
+        val entries = processDiffs(adjusted.values.toList(), rebased, checkoutAbsent, checkout.revision)
         if (baseline.latestCheckout() != checkout) {
             synchronized(scopeLock) {
                 entries.forEach { if (pendingDiffs[it.file] === it) pendingDiffs.remove(it.file) }
@@ -721,7 +733,8 @@ open class SessionManager(private val project: Project) : Disposable {
     private fun processDiffs(
         serverDiffs: List<FileDiff>,
         snapshot: TurnSnapshot,
-        checkoutAbsent: Set<String>
+        checkoutAbsent: Set<String>,
+        checkoutRevision: String? = null
     ): List<DiffEntry> {
         val version = snapshot.scopeVersion ?: scopeVersion.get()
         val generation = snapshot.turnVersion ?: turnVersion.get()
@@ -758,24 +771,50 @@ open class SessionManager(private val project: Project) : Disposable {
             }
             DiffEntry(
                 file = path,
-                diff = wire?.takeIf { it.status == status } ?: FileDiff(path, "", 0, 0, status),
+                // Reviews use the resolved snapshots; do not pin a third copy as a unified patch.
+                diff = wire?.takeIf { it.status == status }?.copy(patch = "") ?: FileDiff(path, "", 0, 0, status),
                 isCreatedExplicitly = addition,
                 resolvedBefore = if (addition) "" else before,
                 resolvedAfter = (after as? FileState.Text)?.content.orEmpty(),
-                scopeVersion = version
+                scopeVersion = version,
+                sessionId = snapshot.sessionId,
+                gitRevision = checkoutRevision ?: snapshot.gitCheckout?.revision
             )
         }
 
-        // Publish only new review snapshots. Concurrent sessions can report the same edit;
-        // keep the original entry identity so an already open review remains actionable.
+        // Preserve identity for duplicate reports only within the same review lineage.
         return synchronized(scopeLock) {
             if (version != scopeVersion.get() || generation != turnVersion.get()) return emptyList()
-            filteredEntries.filter { entry ->
-                if (!isCurrentCandidate(snapshot, entry.file)) return@filter false
+            filteredEntries.mapNotNull { incoming ->
+                val path = incoming.file
+                if (!isCurrentCandidate(snapshot, path)) return@mapNotNull null
                 // A deletion can race the disk read above. Publish under the same lock as revocation.
-                if (entry.isNewFile && creationRevoked(entry.file, snapshot.turnNumber)) return@filter false
-                val pending = pendingDiffs[entry.file]
+                if (incoming.isNewFile && creationRevoked(path, snapshot.turnNumber)) return@mapNotNull null
+                val pending = pendingDiffs[path]
+                if (pending == null && incoming.diff.deleted && checkoutRevision == null) {
+                    val removed = snapshot.sessionId?.let { latestExecution[it]?.removedAdditions?.get(path) }
+                    if (removed?.continuesWith(incoming) == true) return@mapNotNull null
+                }
+                val entry = if (pending != null && checkoutRevision == null && pending.continuesWith(incoming)) {
+                    if (pending.isNewFile && incoming.diff.deleted ||
+                        !pending.isNewFile && !incoming.diff.deleted && pending.resolvedBefore == incoming.resolvedAfter) {
+                        pendingDiffs.remove(path)
+                        return@mapNotNull null
+                    }
+                    val status = when {
+                        pending.isNewFile -> "added"
+                        incoming.diff.deleted -> "deleted"
+                        else -> "modified"
+                    }
+                    incoming.copy(
+                        diff = FileDiff(path, "", 0, 0, status),
+                        resolvedBefore = pending.resolvedBefore,
+                        isCreatedExplicitly = pending.isNewFile,
+                        refreshed = pending.refreshed
+                    )
+                } else incoming
                 val duplicate = pending != null &&
+                    pending.sessionId == entry.sessionId && pending.gitRevision == entry.gitRevision &&
                     pending.resolvedBefore == entry.resolvedBefore &&
                     pending.resolvedAfter == entry.resolvedAfter &&
                     pending.diff.newFile == entry.diff.newFile &&
@@ -785,9 +824,16 @@ open class SessionManager(private val project: Project) : Disposable {
                     pendingDiffs[entry.file] = entry
                     snapshot.sessionId?.let { latestExecution[it]?.published?.put(entry.file, entry) }
                 }
-                !duplicate
+                entry.takeUnless { duplicate }
             }
         }
+    }
+
+    private fun DiffEntry.continuesWith(next: DiffEntry): Boolean {
+        if (sessionId == null || sessionId != next.sessionId || scopeVersion != next.scopeVersion ||
+            gitRevision != next.gitRevision || !canApply || !next.canApply) return false
+        // Never roll back intervening edits. Absence is not equivalent to an empty file.
+        return if (diff.deleted) next.isNewFile else !next.isNewFile && resolvedAfter == next.resolvedBefore
     }
 
     /**

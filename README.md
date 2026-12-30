@@ -145,6 +145,10 @@ When OpenCode edits files, the plugin opens a native IDE diff viewer.
 - **Navigation**: Use **← →** arrows to switch files and **↑ ↓** arrows to jump between changes.
 - **Trigger**: The viewer opens automatically when a tracked turn ends and has reviewable changes.
   It skips files edited by the user during that turn and does not reopen an identical pending diff.
+- **Continuous review**: While the review is open, new changes from the same session are appended
+  without changing the selected file. Repeated edits replace the existing page. When the new edit
+  starts from the last reviewed snapshot on the same Git revision, Reject restores the original
+  baseline across those pending turns. Intervening edits break that continuity.
 - **Progress**: The title shows the file's position in the review batch (e.g., `[1/5]`).
 - **Accept**: Stages the saved change with `git add` if the working tree still matches the review snapshot.
   If the file changed, choose **View File** to inspect it or **Refresh Diff** to compare the

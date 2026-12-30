@@ -31,6 +31,22 @@ open class DiffViewerService(private val project: Project) : Disposable {
     private val reviewGeneration = AtomicLong()
     private var displayToken = Any()
 
+    private var listeningForClose = false
+    private var displayedIndex = 0
+
+    private fun trackReviewClose() {
+        if (listeningForClose) return
+        project.messageBus.connect(this).subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER,
+            object : FileEditorManagerListener {
+                override fun fileClosed(source: FileEditorManager, file: VirtualFile) {
+                    if (lastOpenedDiffFile?.get() === file && !source.isFileOpen(file)) {
+                        logger.info("[DiffViewer] Review tab closed outside batch rebuild")
+                    }
+                }
+            })
+        listeningForClose = true
+    }
+
     /** Path ownership can canonicalize external roots. Only identity checks belong on the EDT. */
     internal fun reopen(manager: SessionManager, load: () -> List<DiffEntry>): Future<*> {
         val generation = reviewGeneration.incrementAndGet()
@@ -42,7 +58,7 @@ open class DiffViewerService(private val project: Project) : Disposable {
             ApplicationManager.getApplication().invokeLater {
                 if (!current()) return@invokeLater
                 val pending = entries.filter(manager::isPending)
-                if (pending.isNotEmpty()) showMultiFileDiff(pending)
+                if (pending.isNotEmpty()) showMultiFileDiff(pending, 0)
             }
         }
     }
@@ -52,18 +68,47 @@ open class DiffViewerService(private val project: Project) : Disposable {
      * Note: entries should have resolvedBefore pre-populated on a background thread.
      */
     open fun showMultiFileDiff(entries: List<DiffEntry>, initialIndex: Int? = null) {
-        if (entries.isEmpty()) return
-        val batch = DiffReviewBatch(entries)
-        if (batch.remaining(project.service()).isEmpty()) return
+        val manager = project.service<SessionManager>()
+        val current = entries.filter(manager::isPending)
+        if (current.isEmpty()) return
+        val last = activeBatch?.get()
+        val previous = last?.takeIf { initialIndex == null && isActive(it) }
+        val selected = previous?.assignedEntry()
+        val merged = previous?.withTurn(manager, current)
+        val reason = when {
+            initialIndex != null -> "explicit"
+            last == null -> "new"
+            previous == null -> "inactive"
+            merged == null -> "different-or-mixed-session"
+            else -> "merge"
+        }
+        val batch = DiffReviewBatch(merged ?: current)
+        val pending = batch.remaining(manager)
+        if (pending.isEmpty()) return
+        val preferred = pending.indexOfFirst {
+            selected != null && it.file == selected.file && it.sessionId == selected.sessionId
+        }
         reviewGeneration.incrementAndGet()
         activeBatch = WeakReference(batch)
-        showBatch(batch, initialIndex ?: 0)
+        showBatch(batch, initialIndex ?: preferred.coerceAtLeast(0), reason)
+    }
+
+    /** A later turn can undo the last change without producing any new diff. */
+    internal fun pruneResolved() {
+        val batch = activeBatch?.get()?.takeIf(::isActive) ?: return
+        val manager = project.service<SessionManager>()
+        if (!batch.hasResolvedEntries(manager)) return
+        val selected = batch.assignedEntry()
+        val index = selected?.let(batch::indexOf) ?: displayedIndex
+        batch.remaining(manager)
+        val preferred = selected?.let(batch::indexOf) ?: -1
+        showBatch(batch, if (preferred >= 0) preferred else index, "prune")
     }
 
     internal fun advance(batch: DiffReviewBatch, index: Int) {
         if (!isActive(batch)) return
         batch.remaining(project.service<SessionManager>())
-        showBatch(batch, index)
+        showBatch(batch, index, "advance")
     }
 
     // A sibling can finish after navigation or a same-batch rebuild. Reconcile the live
@@ -73,12 +118,17 @@ open class DiffViewerService(private val project: Project) : Disposable {
         val manager = project.service<SessionManager>()
         val scope = manager.reviewScope
         return {
+            val live = activeBatch?.get()
+            if (live != null && live !== batch && live.indexOf(entry) >= 0 && manager.isCurrentScope(scope)) {
+                // A later turn carried this exact snapshot while its decision was still in flight.
+                pruneResolved()
+            }
             val index = batch.indexOf(entry)
             if (index >= 0 && generation == reviewGeneration.get() && manager.isCurrentScope(scope) && isActive(batch)) {
                 val selected = batch.assignedEntry()
                 val remaining = batch.remaining(manager)
                 val preferred = remaining.indexOfFirst { it === selected }
-                showBatch(batch, if (preferred >= 0) preferred else index)
+                showBatch(batch, if (preferred >= 0) preferred else index, "decision")
             }
         }
     }
@@ -105,22 +155,28 @@ open class DiffViewerService(private val project: Project) : Disposable {
         if (!isActive(batch) || !manager.isPending(next) || !batch.replace(old, next)) return
         batch.remaining(manager)
         val index = batch.indexOf(next)
-        if (index >= 0) showBatch(batch, index)
+        if (index >= 0) showBatch(batch, index, "refresh")
     }
 
-    private fun showBatch(batch: DiffReviewBatch, index: Int) {
+    private fun showBatch(batch: DiffReviewBatch, index: Int, reason: String) {
         displayToken = Any()
         closeLastOpenedDiff()
-        val requests = batch.requests(project)
-        if (requests.isEmpty()) {
+        if (batch.size == 0) {
+            logger.info("[DiffViewer] Closed empty batch reason=$reason")
             activeBatch = null
             return
         }
 
         // Chain index is passed through the constructor: DiffRequestChain.setIndex() is deprecated.
-        val chain = SimpleDiffRequestChain(requests, index.coerceIn(0, requests.lastIndex))
+        displayedIndex = index.coerceIn(0, batch.size - 1)
+        val chain = if (batch.size == 1) {
+            SimpleDiffRequestChain(batch.requests(project))
+        } else {
+            SimpleDiffRequestChain.fromProducers(batch.producers(project), displayedIndex)
+        }
 
         // Track the opened diff file for cleanup
+        trackReviewClose()
         val connection = project.messageBus.connect(this)
         connection.subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
             override fun fileOpened(source: FileEditorManager, file: VirtualFile) {
@@ -131,7 +187,7 @@ open class DiffViewerService(private val project: Project) : Disposable {
             }
         })
 
-        logger.info("[DiffViewer] Showing ${requests.size} files")
+        logger.info("[DiffViewer] Showing ${batch.size} files reason=$reason loaded=${batch.loadedCount}")
         showChain(batch, chain)
 
         // Cleanup listener if not triggered

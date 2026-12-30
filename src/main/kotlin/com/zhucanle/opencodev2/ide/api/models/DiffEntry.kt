@@ -30,7 +30,10 @@ data class DiffEntry(
     /** Identifies the working-directory scope that produced this snapshot. */
     val scopeVersion: Int? = null,
     /** Includes later changes that must never be rolled back by Reject. */
-    val refreshed: Boolean = false
+    val refreshed: Boolean = false,
+    /** Only contiguous edits from the same session and Git revision share a baseline. */
+    val sessionId: String? = null,
+    val gitRevision: String? = null
 ) {
     /** Only a confirmed addition can be deleted. Even an empty original is a modification. */
     val isNewFile: Boolean get() = isCreatedExplicitly && diff.newFile && resolvedBefore == ""

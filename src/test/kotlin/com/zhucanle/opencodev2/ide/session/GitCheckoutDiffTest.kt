@@ -78,6 +78,47 @@ class GitCheckoutDiffTest {
     private val changed = FileDiff("changed.txt", "", 1, 1, "modified")
 
     @Test
+    fun checkoutResolvesMixedPathsAcrossBatchesWithoutLosingEdits() {
+        manager.onTurnStart("session")
+        git("switch", "target")
+        val additions = (1..140).map { "new file $it.txt" }
+        additions.forEach { File(root, it).writeText("added\n") }
+        File(root, "changed.txt").appendText("AI edit\n")
+        val paths = additions + listOf("target-only.txt", "changed.txt")
+        paths.forEach { manager.onFileEdited("session", it) }
+        val snapshot = checkNotNull(manager.onTurnEnd("session")).copy(
+            aiCreatedFiles = (additions + "target-only.txt").toSet(),
+            capturedBeforeContent = mapOf("changed.txt" to "base content\n")
+        )
+        val diffs = paths.map { FileDiff(it, "", 1, 0, "added") }
+        val entries = manager.getProcessedDiffs(diffs, snapshot)
+        assertEquals(additions.toSet(), entries.filter { it.isNewFile }.map { it.file }.toSet())
+        assertEquals("target content\n", entries.single { !it.isNewFile }.resolvedBefore)
+    }
+
+    @Test
+    fun batchedCheckoutDoesNotConfuseBinaryOrDirectoryEntriesWithMissingFiles() {
+        git("switch", "target")
+        File(root, "binary").writeBytes(byteArrayOf(1, 0, 2))
+        File(root, "folder").mkdir()
+        File(root, "folder/file").writeText("tracked")
+        git("add", ".")
+        git("commit", "-m", "Non-text entries")
+        git("switch", "base")
+        manager.onTurnStart("session")
+        git("switch", "target")
+        File(root, "folder").deleteRecursively()
+        val paths = listOf("binary", "folder", "new.txt")
+        paths.forEach {
+            File(root, it).writeText("text")
+            manager.onFileEdited("session", it)
+        }
+        val snapshot = checkNotNull(manager.onTurnEnd("session")).copy(aiCreatedFiles = paths.toSet())
+        val entries = manager.getProcessedDiffs(paths.map { FileDiff(it, "", 1, 0, "added") }, snapshot)
+        assertEquals("new.txt", entries.single().file)
+    }
+
+    @Test
     fun oversizedReflogCannotBeTreatedAsProofOfNoCheckout() {
         manager.onTurnStart("session")
         File(root, "changed.txt").appendText("AI edit\n")

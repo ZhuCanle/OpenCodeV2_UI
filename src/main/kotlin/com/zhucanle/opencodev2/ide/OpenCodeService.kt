@@ -415,10 +415,9 @@ class OpenCodeService internal constructor(
                 val entries = manager.getProcessedDiffs(diffs, snapshot)
                 if (entries.isEmpty()) {
                     logger.info("[OpenCode] Turn #${snapshot.turnNumber} No diffs to show after processing.")
-                    return@submit
+                } else {
+                    manager.updateKnownState(entries.map { it.file }, snapshot = snapshot)
                 }
-
-                manager.updateKnownState(entries.map { it.file }, snapshot = snapshot)
                 adapters.ui(Runnable {
                     try {
                         if (!connections.valid(context) || !manager.isCurrentTurn(snapshot)) return@Runnable
@@ -426,6 +425,7 @@ class OpenCodeService internal constructor(
                             manager.isCurrentCandidate(snapshot, it.file) && manager.isPending(it)
                         }
                         if (current.isNotEmpty()) diffViewerService.showMultiFileDiff(current)
+                        else diffViewerService.pruneResolved()
                     } finally {
                         manager.finishReview(snapshot)
                     }

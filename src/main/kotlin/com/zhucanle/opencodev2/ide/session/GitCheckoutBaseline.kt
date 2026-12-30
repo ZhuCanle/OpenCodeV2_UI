@@ -52,11 +52,38 @@ data class GitCheckoutBaseline(
         History.Unknown
     }
 
-    /** Null means unreadable or non-text; a missing tree entry is a known absent file. */
+    /** Batch only metadata. Filtered blob sizes can differ from Git's --batch header. */
+    internal fun treeReader(commit: String, absolutePaths: Collection<String>): (String) -> TreeFile? {
+        val listings = mutableMapOf<String, String>()
+        val paths = absolutePaths.filter { PathUtil.isUnder(root, it) }
+            .map { PathUtil.relativizeToProject(root, it) }
+        // Mixing a directory and its descendants can suppress the directory entry in ls-tree.
+        for (group in paths.groupBy { path -> path.count { it == '/' } }.values) {
+            for (batch in group.chunked(128)) {
+                if (batch.size == 1 || batch.sumOf { it.length + 3 } > 30000) continue
+                val output = git(root, "ls-tree", "-z", commit, "--", *batch.toTypedArray()) ?: continue
+                if (output.isNotEmpty() && !output.endsWith('\u0000')) continue
+                val records = output.splitToSequence('\u0000').filter { it.isNotEmpty() }
+                    .associateBy { it.substringAfter('\t') }
+                // Fall back to individual lookup if Git rewrote a path (e.g. Unicode composition).
+                if (!batch.toSet().containsAll(records.keys)) continue
+                for (path in batch) listings[path] = records[path].orEmpty()
+            }
+        }
+        return { absolute -> readTreeFile(commit, absolute, true, listings) }
+    }
+
     internal fun readFile(commit: String, absolutePath: String, filtered: Boolean = true): TreeFile? {
+        return readTreeFile(commit, absolutePath, filtered, emptyMap())
+    }
+
+    /** Null means unreadable or non-text; a missing tree entry is a known absent file. */
+    private fun readTreeFile(
+        commit: String, absolutePath: String, filtered: Boolean, listings: Map<String, String>
+    ): TreeFile? {
         if (!PathUtil.isUnder(root, absolutePath)) return null
         val path = PathUtil.relativizeToProject(root, absolutePath)
-        val listing = git(root, "ls-tree", "-z", commit, "--", path) ?: return null
+        val listing = listings[path] ?: git(root, "ls-tree", "-z", commit, "--", path) ?: return null
         if (listing.isEmpty()) return TreeFile(false, "")
         val header = listing.substringBefore('\t').split(' ')
         if (header.size != 3 || header[0] !in setOf("100644", "100755") || header[1] != "blob") return null

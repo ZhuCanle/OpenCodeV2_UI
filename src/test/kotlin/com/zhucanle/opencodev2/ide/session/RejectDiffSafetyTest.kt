@@ -1221,6 +1221,164 @@ class RejectDiffSafetyTest : BasePlatformTestCase() {
         assertEquals("AI", File(directory, "a.txt").readText())
     }
 
+    private fun reviewTurn(session: String, vararg edits: Pair<String, String>): List<DiffEntry> {
+        val before = edits.associate { (path, _) -> path to File(directory, path).readText() }
+        assertTrue(manager.onTurnStart(session))
+        for ((path, text) in edits) {
+            createFile(path, text)
+            manager.onFileEdited(session, path)
+        }
+        val snapshot = checkNotNull(manager.onTurnEnd(session)).copy(capturedBeforeContent = before)
+        return manager.getProcessedDiffs(emptyList(), snapshot).also { manager.finishReview(snapshot) }
+    }
+
+    private fun reviewViewer(): DiffViewerService {
+        project.replaceService(SessionManager::class.java, manager, testRootDisposable)
+        val viewer = object : DiffViewerService(project) {
+            override fun showChain(batch: DiffReviewBatch, chain: SimpleDiffRequestChain) {
+                displayed = batch
+                batch.requests(project)[chain.index].onAssigned(true)
+            }
+        }
+        project.replaceService(DiffViewerService::class.java, viewer, testRootDisposable)
+        return viewer
+    }
+
+    private lateinit var displayed: DiffReviewBatch
+
+    fun testDelayedProducerCannotRecacheRemovedSnapshot() {
+        createFile("a", "original")
+        val entry = reviewTurn("s", "a" to "one").single()
+        val batch = DiffReviewBatch(listOf(entry))
+        val producer = batch.producers(project).single()
+        assertTrue(reject(entry))
+        assertEmpty(batch.remaining(manager))
+        producer.process(com.intellij.openapi.util.UserDataHolderBase(), com.intellij.openapi.progress.EmptyProgressIndicator())
+        assertEquals(0, batch.loadedCount)
+    }
+
+    fun testReviewKeepsSnapshotsWithoutRetainingWirePatch() {
+        createFile("a", "after")
+        val snapshot = TurnSnapshot(1, setOf("a"), setOf("a"), emptySet(), emptySet(), null,
+            capturedBeforeContent = mapOf("a" to "before"))
+        val wire = FileDiff("a", "-before\n+after", 1, 1, "modified")
+        val entry = manager.getProcessedDiffs(listOf(wire), snapshot).single()
+        assertEquals("before", entry.beforeContent)
+        assertEquals("after", entry.resolvedAfter)
+        assertEquals(wire.copy(patch = ""), entry.diff)
+    }
+
+    fun testFiveOpenFilesSurviveSingleFileTurnWithoutEagerDocuments() {
+        project.replaceService(SessionManager::class.java, manager, testRootDisposable)
+        val viewer = object : DiffViewerService(project) {
+            override fun showChain(batch: DiffReviewBatch, chain: SimpleDiffRequestChain) {
+                displayed = batch
+                assertEquals(0, batch.loadedCount)
+                val producer = chain.requests[chain.index]
+                val request = producer.process(chain, com.intellij.openapi.progress.EmptyProgressIndicator())
+                request.onAssigned(true)
+                assertEquals(1, batch.loadedCount)
+            }
+        }
+        Disposer.register(testRootDisposable, viewer)
+        val names = listOf("a", "b", "c", "d", "e")
+        names.forEach { createFile(it, "original") }
+        viewer.showMultiFileDiff(reviewTurn("s", *names.map { it to "one" }.toTypedArray()).sortedBy { it.file }, 3)
+        viewer.showMultiFileDiff(reviewTurn("s", "b" to "two"))
+        assertEquals(names, displayed.remaining(manager).map { it.file })
+        assertEquals("d", displayed.assignedEntry()?.file)
+    }
+
+    fun testLateDecisionPrunesOnlyTheCarriedSnapshot() {
+        val viewer = reviewViewer()
+        createFile("a", "original")
+        createFile("b", "original")
+        val first = reviewTurn("s", "a" to "one")
+        viewer.showMultiFileDiff(first)
+        val reconcile = viewer.afterDecision(displayed, first.single())
+        viewer.showMultiFileDiff(reviewTurn("s", "b" to "two"))
+        assertTrue(reject(first.single()))
+        reconcile()
+        assertEquals(listOf("b"), displayed.requests(project).map { it.title })
+        assertEquals("b", displayed.assignedEntry()?.file)
+    }
+
+    fun testSessionChangeWithIdenticalDiffBreaksBaselineContinuity() {
+        createFile("a", "original")
+        reviewTurn("s", "a" to "one")
+        createFile("a", "original")
+        reviewTurn("other", "a" to "one")
+        assertEquals("one", reviewTurn("s", "a" to "two").single().resolvedBefore)
+    }
+
+    fun testDeletingPendingAdditionCancelsReviewWithoutRestoringFile() {
+        manager.onTurnStart("s")
+        val file = createFile("added.txt", "one")
+        manager.onFileEdited("s", file.name)
+        val first = checkNotNull(manager.onTurnEnd("s")).copy(
+            baselineLabel = null, aiCreatedFiles = setOf(file.name), existedBefore = emptySet()
+        )
+        val added = manager.getProcessedDiffs(listOf(FileDiff(file.name, "", 1, 0, "added")), first).single()
+        assertTrue(added.isNewFile)
+        manager.finishReview(first)
+        manager.onTurnStart("s")
+        manager.onFileEdited("s", file.name)
+        runWriteAction { file.delete(this) }
+        assertFalse(manager.isPending(added))
+        val second = checkNotNull(manager.onTurnEnd("s")).copy(capturedBeforeContent = mapOf("added.txt" to "one"))
+        assertEmpty(manager.getProcessedDiffs(listOf(FileDiff("added.txt", "", 0, 1, "deleted")), second))
+        assertNull(manager.getDiffForFile("added.txt"))
+    }
+
+    fun testNewTurnRetainsSelectedPendingFileAndAppendsNewChanges() {
+        val viewer = reviewViewer()
+        listOf("a", "b", "c", "d", "e").forEach { createFile(it, "original") }
+        val first = reviewTurn("s", "a" to "one", "b" to "one", "c" to "one").sortedBy { it.file }
+        viewer.showMultiFileDiff(first, 1)
+        val oldGuard = viewer.reviewGuard(displayed, first[1])
+        assertTrue(reject(first[0]))
+        viewer.showMultiFileDiff(reviewTurn("s", "d" to "two"))
+        assertEquals(listOf("b", "c", "d"), displayed.remaining(manager).map { it.file })
+        assertSame(first[1], displayed.assignedEntry())
+        assertFalse(oldGuard())
+        val updated = reviewTurn("s", "b" to "three").single()
+        viewer.showMultiFileDiff(listOf(updated))
+        assertEquals(listOf("b", "c", "d"), displayed.remaining(manager).map { it.file })
+        assertSame(updated, displayed.assignedEntry())
+        assertEquals("original", updated.resolvedBefore)
+        assertFalse(reject(first[1]))
+        assertTrue(reject(updated))
+        assertEquals("original", File(directory, "b").readText())
+        assertEmpty(reviewTurn("s", "d" to "original"))
+        viewer.pruneResolved()
+        assertEquals(listOf("c"), displayed.requests(project).map { it.title })
+        viewer.showMultiFileDiff(reviewTurn("other", "e" to "another session"))
+        assertEquals(listOf("e"), displayed.remaining(manager).map { it.file })
+    }
+
+    fun testCumulativeReviewPreservesRefreshProtection() {
+        createFile("a", "original")
+        val first = reviewTurn("s", "a" to "one").single()
+        createFile("a", "manual")
+        val refreshed = (refresh(first) as RefreshResult.Replaced).entry
+        val next = reviewTurn("s", "a" to "two").single()
+        assertEquals(refreshed.resolvedBefore, next.resolvedBefore)
+        assertTrue(next.refreshed)
+        assertFalse(reject(next))
+        assertEquals("two", File(directory, "a").readText())
+    }
+
+    fun testCumulativeReviewStopsAtUserEditsAndSessionChanges() {
+        createFile("a", "original")
+        reviewTurn("s", "a" to "one")
+        createFile("a", "manual")
+        assertEquals("manual", reviewTurn("s", "a" to "two").single().resolvedBefore)
+        assertEquals("two", reviewTurn("other", "a" to "three").single().resolvedBefore)
+        assertEquals("two", reviewTurn("other", "a" to "four").single().resolvedBefore)
+        assertEmpty(reviewTurn("other", "a" to "two"))
+        assertNull(manager.getDiffForFile("a"))
+    }
+
     fun testConcurrentSiblingAcceptReconcilesLatestPage() = checkSiblingAccept(false)
 
     fun testClosedBatchIgnoresSiblingAccept() = checkSiblingAccept(true)
